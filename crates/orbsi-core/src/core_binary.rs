@@ -92,6 +92,53 @@ pub fn locate_and_verify_core(paths: &AppPaths) -> Result<LocatedCore, String> {
     Err("未找到 Mihomo 内核 (core/mihomo.exe)，请确认安装包完整".to_string())
 }
 
+/// Locates and verifies the requested proxy core engine (`Mihomo` or `SingBox`).
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
+pub fn locate_and_verify_core_for(
+    paths: &AppPaths,
+    engine: crate::config::CoreEngine,
+) -> Result<LocatedCore, String> {
+    match engine {
+        crate::config::CoreEngine::Mihomo => locate_and_verify_core(paths),
+        crate::config::CoreEngine::SingBox => {
+            let mut candidates = vec![paths.core_dir.join("sing-box.exe")];
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    candidates.push(dir.join("core").join("sing-box.exe"));
+                    candidates.push(dir.join("sing-box.exe"));
+                    if let Some(parent) = dir.parent().and_then(|p| p.parent()) {
+                        candidates.push(parent.join("core").join("sing-box.exe"));
+                    }
+                }
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                candidates.push(cwd.join("core").join("sing-box.exe"));
+            }
+
+            for candidate in candidates {
+                if !candidate.is_file() {
+                    continue;
+                }
+                let actual_sha = sha256_file(&candidate)?;
+                return Ok(LocatedCore {
+                    path: candidate,
+                    version: "sing-box".to_string(),
+                    sha256: actual_sha,
+                });
+            }
+            Err("未找到 sing-box 内核 (core/sing-box.exe)，请确认安装包完整或切换回 Mihomo 内核".to_string())
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "android"))]
+pub fn locate_and_verify_core_for(
+    paths: &AppPaths,
+    _engine: crate::config::CoreEngine,
+) -> Result<LocatedCore, String> {
+    locate_and_verify_core(paths)
+}
+
 /// Locates `T-helper.exe` next to the running `T.exe`.
 pub fn locate_helper_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;

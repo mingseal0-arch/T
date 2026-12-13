@@ -59,6 +59,23 @@ jobs:
           Set-Content -LiteralPath "core/core-manifest.json" -Value $manifest -Encoding UTF8
           Write-Host "Fetched Mihomo $($rel.tag_name) ($size bytes, sha256=$hash)"
 
+      - name: Fetch latest sing-box core
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/SagerNet/sing-box/releases/latest" -Headers @{ "User-Agent" = "T-CI" }
+          $asset = $rel.assets | Where-Object { $_.name -like "sing-box-*-windows-amd64.zip" } | Select-Object -First 1
+          if (-not $asset) { throw "No sing-box-*-windows-amd64.zip asset found in latest release" }
+          $zipPath = Join-Path $env:RUNNER_TEMP $asset.name
+          $extractDir = Join-Path $env:RUNNER_TEMP "singbox-extract"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath
+          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
+          $exe = Get-ChildItem -Path $extractDir -Recurse -Filter "sing-box.exe" | Select-Object -First 1
+          if (-not $exe) { throw "No sing-box.exe found inside downloaded sing-box archive" }
+          Copy-Item -LiteralPath $exe.FullName -Destination "core/sing-box.exe" -Force
+          Write-Host "Fetched sing-box $($rel.tag_name) ($((Get-Item 'core/sing-box.exe').Length) bytes)"
+
       - name: Package portable zip
         shell: pwsh
         run: |
@@ -69,6 +86,9 @@ jobs:
           Copy-Item -LiteralPath "target/release/T.exe" -Destination $pkgDir -Force
           Copy-Item -LiteralPath "target/release/T-helper.exe" -Destination $pkgDir -Force
           Copy-Item -LiteralPath "core/mihomo.exe" -Destination (Join-Path $pkgDir "core/mihomo.exe") -Force
+          if (Test-Path "core/sing-box.exe") {
+            Copy-Item -LiteralPath "core/sing-box.exe" -Destination (Join-Path $pkgDir "core/sing-box.exe") -Force
+          }
           Copy-Item -LiteralPath "core/core-manifest.json" -Destination (Join-Path $pkgDir "core/core-manifest.json") -Force
           if (Test-Path "T-Windows-x64.zip") { Remove-Item -Force "T-Windows-x64.zip" }
           Compress-Archive -Path "$pkgDir\*" -DestinationPath "T-Windows-x64.zip" -Force

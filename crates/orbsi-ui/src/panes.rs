@@ -1,5 +1,5 @@
 use crate::{
-    app::{ActivePane, ConnSort, DnsKind, Message, SettingsModal},
+    app::{ActivePane, ConnSort, DnsKind, Message, ScenePreset, SettingsModal},
     controls::{Style, layer, spacer},
     desktop::Ui,
     format::{format_bytes, format_delay, subscription_expiry, subscription_quota, truncate_visual},
@@ -9,7 +9,7 @@ use crate::{
 };
 use nsh_base::button;
 use nsh_core::prelude::*;
-use orbsi_core::config::{AppSettings, ProfileSource, ProxyMode, ThemeMode};
+use orbsi_core::config::{AppSettings, CoreEngine, ProfileSource, ProxyMode, ThemeMode};
 
 #[cfg(windows)]
 use orbsi_core::win_net::{HelperServiceState, is_process_elevated};
@@ -1348,6 +1348,7 @@ pub fn settings(s: Style) -> AnyElement {
     let proxy_dns = ui.observe(|a| a.settings.proxy_dns.clone());
     let tun_stack = ui.observe(|a| a.settings.tun_stack);
     let dns_strategy = ui.observe(|a| a.settings.dns_strategy);
+    let core_engine = ui.observe(|a| a.settings.core_engine);
     #[cfg(not(target_os = "android"))]
     let pref = ui.observe(|a| a.settings.ui_scale_percent);
     #[cfg(windows)]
@@ -1594,6 +1595,41 @@ pub fn settings(s: Style) -> AnyElement {
         .pb(s.p(12.))
         .gap(s.p(6.))
         .child(banner(s, false))
+        .child(section_label("场景预设"))
+        .child(
+            s.card()
+                .h(s.p(40.))
+                .px(s.p(10.))
+                .flex_row()
+                .items_center()
+                .gap(s.p(6.))
+                .child(s.image(I::SlidersHorizontalDuotone, 16., p.accent))
+                .child(s.text("一键预设", 13., p.text_primary, true).flex_1())
+                .child(chip(
+                    s,
+                    "极速日常",
+                    None,
+                    Message::ApplyScenePreset(ScenePreset::Speed),
+                    false,
+                    true,
+                ))
+                .child(chip(
+                    s,
+                    "强隐私",
+                    None,
+                    Message::ApplyScenePreset(ScenePreset::Privacy),
+                    false,
+                    true,
+                ))
+                .child(chip(
+                    s,
+                    "兼容避坑",
+                    None,
+                    Message::ApplyScenePreset(ScenePreset::Compat),
+                    false,
+                    true,
+                )),
+        )
         .child(section_label("分流与规则"))
         .child(toggle(
             s,
@@ -1737,6 +1773,30 @@ pub fn settings(s: Style) -> AnyElement {
             |a| a.launch_on_startup,
             Message::ToggleLaunchOnStartup,
         )))
+        .child(
+            s.card()
+                .h(s.p(40.))
+                .px(s.p(10.))
+                .flex_row()
+                .items_center()
+                .gap(s.p(8.))
+                .child(s.image(I::ArrowsClockwiseDuotone, 16., p.accent))
+                .child(s.text("代理内核引擎", 13., p.text_primary, true).flex_1())
+                .child(dynamic(move || {
+                    let label = match core_engine.get() {
+                        CoreEngine::Mihomo => "Mihomo",
+                        CoreEngine::SingBox => "sing-box",
+                    };
+                    chip(
+                        s,
+                        label,
+                        Some(I::ArrowsClockwiseDuotone),
+                        Message::ToggleCoreEngine,
+                        false,
+                        true,
+                    )
+                })),
+        )
         .child(
             s.card()
                 .h(s.p(40.))

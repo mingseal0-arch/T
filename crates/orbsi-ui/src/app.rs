@@ -120,6 +120,13 @@ pub(super) enum ConnState {
 #[cfg(target_os = "android")]
 type PickedYaml = Option<(String, Result<String, String>)>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScenePreset {
+    Speed,
+    Privacy,
+    Compat,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Navigate(ActivePane),
@@ -230,6 +237,8 @@ pub enum Message {
     ToggleKillSwitch,
     ReleaseKillSwitch,
     ToggleCompactNodes,
+    ApplyScenePreset(ScenePreset),
+    ToggleCoreEngine,
     CycleTunStack,
     ToggleDnsStrategy,
     ToggleTcpConcurrent,
@@ -1660,6 +1669,62 @@ impl OrbsiApp {
             Message::ToggleCompactNodes => {
                 self.settings.compact_nodes = !self.settings.compact_nodes;
                 self.save_settings_quiet();
+            }
+            Message::ApplyScenePreset(preset) => {
+                match preset {
+                    ScenePreset::Speed => {
+                        self.settings.tun_stack = orbsi_core::config::TunStackMode::GVisor;
+                        self.settings.dns_strategy = orbsi_core::config::DnsStrategy::FakeIp;
+                        self.settings.override_dns = true;
+                        self.settings.tcp_concurrent = false;
+                        self.settings.anti_webrtc = true;
+                        self.settings.anti_dns_leak = false;
+                        self.settings.anti_ip_leak = false;
+                        self.settings.kill_switch = false;
+                        self.banner_msg = Some((false, "已应用「极速日常」预设（Fake-IP + gVisor）".to_string()));
+                    }
+                    ScenePreset::Privacy => {
+                        self.settings.tun_stack = orbsi_core::config::TunStackMode::GVisor;
+                        self.settings.dns_strategy = orbsi_core::config::DnsStrategy::FakeIp;
+                        self.settings.override_dns = true;
+                        self.settings.tcp_concurrent = false;
+                        self.settings.anti_webrtc = true;
+                        self.settings.anti_dns_leak = true;
+                        self.settings.anti_ip_leak = true;
+                        self.settings.kill_switch = true;
+                        self.banner_msg = Some((false, "已应用「强隐私安全」预设（全防泄露 + Kill Switch）".to_string()));
+                    }
+                    ScenePreset::Compat => {
+                        self.settings.tun_stack = orbsi_core::config::TunStackMode::GVisor;
+                        self.settings.dns_strategy = orbsi_core::config::DnsStrategy::RedirHost;
+                        self.settings.override_dns = false;
+                        self.settings.tcp_concurrent = false;
+                        self.settings.anti_webrtc = false;
+                        self.settings.anti_dns_leak = false;
+                        self.settings.anti_ip_leak = false;
+                        self.settings.kill_switch = false;
+                        self.banner_msg = Some((false, "已应用「兼容避坑」预设（gVisor + 兼容 DNS）".to_string()));
+                    }
+                }
+                if !self.settings.kill_switch && self.kill_switch_engaged {
+                    self.kill_switch_engaged = false;
+                    let _ = orbsi_core::win_net::set_kill_switch_firewall(false);
+                }
+                self.save_settings_quiet();
+                self.toggle_and_reconnect(|_| {});
+            }
+            Message::ToggleCoreEngine => {
+                self.settings.core_engine = match self.settings.core_engine {
+                    orbsi_core::config::CoreEngine::Mihomo => orbsi_core::config::CoreEngine::SingBox,
+                    orbsi_core::config::CoreEngine::SingBox => orbsi_core::config::CoreEngine::Mihomo,
+                };
+                self.save_settings_quiet();
+                let label = match self.settings.core_engine {
+                    orbsi_core::config::CoreEngine::Mihomo => "Mihomo",
+                    orbsi_core::config::CoreEngine::SingBox => "sing-box",
+                };
+                self.banner_msg = Some((false, format!("代理内核已切换为 {label}")));
+                self.toggle_and_reconnect(|_| {});
             }
             Message::CycleTunStack => {
                 self.settings.tun_stack = self.settings.tun_stack.next();

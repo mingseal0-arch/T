@@ -294,6 +294,10 @@ impl ProxyEngine {
         if text.trim().is_empty() {
             return Err("订阅链接返回内容为空".to_string());
         }
+        // Validate node parsing before returning so a broken/HTML response never overwrites a working profile.
+        if let Err(e) = crate::parser::subscription_nodes(&text) {
+            return Err(format!("订阅内容校验失败（已保留原配置）：{e}"));
+        }
         Ok(FetchedSubscription {
             content: text,
             suggested_name,
@@ -357,7 +361,7 @@ impl ProxyEngine {
         }
         self.stop_locked().await;
 
-        let core = locate_and_verify_core(&self.paths)?;
+        let core = crate::core_binary::locate_and_verify_core_for(&self.paths, settings.core_engine)?;
         let port = pick_ephemeral_port()?;
         let controller_addr = format!("127.0.0.1:{port}");
         let controller_secret = generate_secret();
@@ -367,35 +371,43 @@ impl ProxyEngine {
         } else {
             None
         };
-        let built = build_runtime_config(
-            raw_profile_yaml,
-            &RuntimeConfigOptions {
-                controller_addr: controller_addr.clone(),
-                controller_secret: controller_secret.clone(),
-                mode: settings.mode,
-                override_dns: settings.override_dns,
-                ipv6: settings.ipv6,
-                tun_enable: true,
-                selected_node: settings.selected_node.clone(),
-                global_rules_yaml,
-                direct_dns: settings.direct_dns.clone(),
-                proxy_dns: if !settings.proxy_dns.is_empty() {
-                    settings.proxy_dns.clone()
-                } else if !settings.overseas_dns.is_empty() {
-                    settings.overseas_dns.clone()
-                } else {
-                    settings.custom_dns.clone()
-                },
-                direct_rules: merge_process_and_net_rules(&settings.process_direct_rules, &settings.direct_rules),
-                proxy_rules: merge_process_and_net_rules(&settings.process_proxy_rules, &settings.proxy_rules),
-                anti_webrtc: settings.anti_webrtc,
-                anti_dns_leak: settings.anti_dns_leak,
-                anti_ip_leak: settings.anti_ip_leak,
-                tun_stack: settings.tun_stack,
-                dns_strategy: settings.dns_strategy,
-                tcp_concurrent: settings.tcp_concurrent,
+        let rt_opts = RuntimeConfigOptions {
+            controller_addr: controller_addr.clone(),
+            controller_secret: controller_secret.clone(),
+            mode: settings.mode,
+            override_dns: settings.override_dns,
+            ipv6: settings.ipv6,
+            tun_enable: true,
+            selected_node: settings.selected_node.clone(),
+            global_rules_yaml,
+            direct_dns: settings.direct_dns.clone(),
+            proxy_dns: if !settings.proxy_dns.is_empty() {
+                settings.proxy_dns.clone()
+            } else if !settings.overseas_dns.is_empty() {
+                settings.overseas_dns.clone()
+            } else {
+                settings.custom_dns.clone()
             },
-        )?;
+            direct_rules: merge_process_and_net_rules(&settings.process_direct_rules, &settings.direct_rules),
+            proxy_rules: merge_process_and_net_rules(&settings.process_proxy_rules, &settings.proxy_rules),
+            anti_webrtc: settings.anti_webrtc,
+            anti_dns_leak: settings.anti_dns_leak,
+            anti_ip_leak: settings.anti_ip_leak,
+            tun_stack: settings.tun_stack,
+            dns_strategy: settings.dns_strategy,
+            tcp_concurrent: settings.tcp_concurrent,
+        };
+        let is_singbox = settings.core_engine == crate::config::CoreEngine::SingBox;
+        let (built_mihomo, config_payload, primary_group, nodes) = if is_singbox {
+            let sb = crate::singbox::build_singbox_runtime_config(raw_profile_yaml, &rt_opts)?;
+            (None, sb.json, sb.primary_group, sb.nodes)
+        } else {
+            let m = build_runtime_config(raw_profile_yaml, &rt_opts)?;
+            let pg = m.primary_group.clone();
+            let ns = m.nodes.clone();
+            let yml = m.yaml.clone();
+            (Some(m), yml, pg, ns)
+        };
 
         // Decide launch strategy: Helper Service (preferred) -> Direct if already Admin -> One-time UAC helper install
         #[cfg(not(windows))]
@@ -412,34 +424,37 @@ impl ProxyEngine {
                 let allowed = local_base.join("T");
                 !path_starts_with_ci(&self.paths.runtime_dir, &allowed)
             });
+        let cfg_filename = if is_singbox { "config.json" } else { "config.yaml" };
         let (launch_home_dir, launch_cfg_path, launch_log_path) = if needs_local_stage {
             if let Some(local_base) = dirs::data_local_dir() {
                 let staged_rt = local_base.join("T").join("runtime");
                 fs::create_dir_all(&staged_rt)
                     .map_err(|e| format!("创建运行暂存目录失败: {e}"))?;
-                let staged_cfg = staged_rt.join("config.yaml");
+                let staged_cfg = staged_rt.join(cfg_filename);
                 let staged_log = staged_rt.join("mihomo.log");
                 (staged_rt, staged_cfg, staged_log)
             } else {
                 (
                     self.paths.runtime_dir.clone(),
-                    self.paths.runtime_config_path(),
+                    self.paths.runtime_dir.join(cfg_filename),
                     self.paths.runtime_log_path(),
                 )
             }
         } else {
             (
                 self.paths.runtime_dir.clone(),
-                self.paths.runtime_config_path(),
+                self.paths.runtime_dir.join(cfg_filename),
                 self.paths.runtime_log_path(),
             )
         };
 
         // Remove any 0-byte / truncated GeoDB files left behind by previous interrupted runs.
         cleanup_empty_geodb_files(&launch_home_dir);
-        built.prepare_home(&launch_home_dir)?;
+        if let Some(ref m) = built_mihomo {
+            m.prepare_home(&launch_home_dir)?;
+        }
 
-        fs::write(&launch_cfg_path, built.yaml.as_bytes())
+        fs::write(&launch_cfg_path, config_payload.as_bytes())
             .map_err(|e| format!("写入运行配置失败: {e}"))?;
 
         if !self.operation_is_current(operation) {
@@ -528,7 +543,7 @@ impl ProxyEngine {
         let session = ActiveSession {
             controller_addr: controller_addr.clone(),
             controller_secret: controller_secret.clone(),
-            primary_group: built.primary_group.clone(),
+            primary_group: primary_group.clone(),
             core_version,
             using_helper,
             helper_port,
@@ -574,7 +589,7 @@ impl ProxyEngine {
 
         // Align BOTH `primary_group` and built-in `GLOBAL` onto the active node WITHOUT killing
         // brand-new in-flight connections or cold `.mrs` rule-provider downloads.
-        let fallback_node = pick_default_node(&built.nodes);
+        let fallback_node = pick_default_node(&nodes);
         let effective_node = settings
             .selected_node
             .as_deref()
@@ -664,9 +679,11 @@ impl ProxyEngine {
         }
         // Scrub ephemeral runtime config files so node UUIDs/keys don't linger on disk.
         let _ = fs::remove_file(self.paths.runtime_config_path());
+        let _ = fs::remove_file(self.paths.runtime_dir.join("config.json"));
         #[cfg(windows)]
         if let Some(local_base) = dirs::data_local_dir() {
             let _ = fs::remove_file(local_base.join("T").join("runtime").join("config.yaml"));
+            let _ = fs::remove_file(local_base.join("T").join("runtime").join("config.json"));
         }
     }
 
@@ -1558,11 +1575,17 @@ fn spawn_mihomo_direct(
         .try_clone()
         .map_err(|e| format!("复制内核日志句柄失败: {e}"))?;
 
+    let is_singbox = core_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().contains("sing-box"));
     let mut cmd = Command::new(core_exe);
-    cmd.arg("-d")
-        .arg(home_dir)
-        .arg("-f")
-        .arg(config_path)
+    if is_singbox {
+        cmd.arg("run").arg("-c").arg(config_path).arg("-D").arg(home_dir);
+    } else {
+        cmd.arg("-d").arg(home_dir).arg("-f").arg(config_path);
+    }
+    cmd
         // Cap Go GC heap so mihomo.exe stays ~35-70 MB even with 140k+ rulesets
         .env("GOMEMLIMIT", "96MiB")
         .env("GOGC", "40")

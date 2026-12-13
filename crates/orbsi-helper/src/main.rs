@@ -117,9 +117,31 @@ mod win_service {
                     return Err("配置路径不在允许的 T 用户数据目录内".to_string());
                 }
             }
-            if !self.core_exe.is_file() {
-                return Err(format!("内核文件缺失: {}", self.core_exe.display()));
-            }
+            let is_json_cfg = cfg_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+            let launch_exe = if is_json_cfg {
+                let sb = install_root_dir().join("sing-box.exe");
+                if sb.is_file() {
+                    sb
+                } else if self
+                    .core_exe
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().contains("sing-box"))
+                    && self.core_exe.is_file()
+                {
+                    self.core_exe.clone()
+                } else {
+                    return Err("未找到 sing-box 内核 (sing-box.exe)，请重新安装服务或切换回 Mihomo".to_string());
+                }
+            } else {
+                if !self.core_exe.is_file() {
+                    return Err(format!("内核文件缺失: {}", self.core_exe.display()));
+                }
+                self.core_exe.clone()
+            };
             if !cfg_path.is_file() {
                 return Err(format!("运行配置文件不存在: {}", cfg_path.display()));
             }
@@ -148,12 +170,12 @@ mod win_service {
                 .try_clone()
                 .map_err(|e| format!("复制日志句柄失败: {e}"))?;
 
-            let is_singbox = self
-                .core_exe
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.to_ascii_lowercase().contains("sing-box"));
-            let mut cmd = Command::new(&self.core_exe);
+            let is_singbox = is_json_cfg
+                || launch_exe
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().contains("sing-box"));
+            let mut cmd = Command::new(&launch_exe);
             if is_singbox {
                 cmd.arg("run").arg("-c").arg(&cfg_path).arg("-D").arg(&home_path);
             } else {
@@ -553,6 +575,13 @@ mod win_service {
         if normalize_path(core_src) != normalize_path(&dst_core) && !files_identical(core_src, &dst_core) {
             fs::copy(core_src, &dst_core)
                 .map_err(|e| format!("复制 Mihomo 内核失败: {e}"))?;
+        }
+        if let Some(src_dir) = core_src.parent() {
+            let src_sb = src_dir.join("sing-box.exe");
+            let dst_sb = install_dir.join("sing-box.exe");
+            if src_sb.is_file() && !files_identical(&src_sb, &dst_sb) {
+                let _ = fs::copy(&src_sb, &dst_sb);
+            }
         }
 
         let bin_cmd = format!(

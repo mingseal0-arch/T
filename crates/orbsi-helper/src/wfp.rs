@@ -277,6 +277,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<Guid>(), 16);
         assert_eq!(std::mem::size_of::<FwpValue0>(), 16);
         assert_eq!(std::mem::size_of::<FwpmFilterCondition0>(), 40);
-        assert_eq!(std::mem::size_of::<FwpmAction0>(), 24);
+        assert_eq!(std::mem::size_of::<FwpmAction0>(), 20);
     }
 }

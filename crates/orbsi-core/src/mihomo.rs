@@ -1288,10 +1288,25 @@ impl ProxyEngine {
         core_exe: &Path,
         allow_uac: bool,
     ) -> Result<Option<u16>, String> {
-        // 1. If OrbsiTunHelper service is already running & healthy -> use it immediately (0 UAC!)
+        // 1. If TTunHelper service is already running & healthy -> use it immediately (0 UAC!)
         if let HelperServiceState::Running { port } = query_helper_state() {
             if self.helper_ping(port).await.is_ok() {
                 return Ok(Some(port));
+            }
+        }
+
+        // 1b. If installed as SERVICE_DEMAND_START and stopped -> start on demand with 0 UAC!
+        if matches!(query_helper_state(), HelperServiceState::InstalledStopped) {
+            if crate::win_net::start_helper_service_if_installed().is_ok() {
+                let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+                while tokio::time::Instant::now() < wait_deadline {
+                    if let HelperServiceState::Running { port } = query_helper_state() {
+                        if self.helper_ping(port).await.is_ok() {
+                            return Ok(Some(port));
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
             }
         }
 
@@ -1330,6 +1345,13 @@ impl ProxyEngine {
     }
 
     async fn helper_ping(&self, port: u16) -> Result<HelperPingResponse, String> {
+        if let Ok(raw) = crate::win_net::call_helper_pipe(&crate::helper_proto::HelperPipeRequest::Ping) {
+            if let Ok(body) = serde_json::from_str::<HelperPingResponse>(&raw) {
+                if body.version == HELPER_PROTOCOL_VERSION {
+                    return Ok(body);
+                }
+            }
+        }
         let resp = self
             .http
             .get(format!("http://127.0.0.1:{port}/ping"))
@@ -1362,6 +1384,19 @@ impl ProxyEngine {
             config_path: config_path.to_string_lossy().into_owned(),
             client_pid: std::process::id(),
         };
+        if let Ok(raw) = crate::win_net::call_helper_pipe(
+            &crate::helper_proto::HelperPipeRequest::Start(req.clone()),
+        ) {
+            if let Ok(body) = serde_json::from_str::<HelperStartResponse>(&raw) {
+                return if body.ok {
+                    Ok(body.core_pid.unwrap_or(0))
+                } else {
+                    Err(body
+                        .error
+                        .unwrap_or_else(|| "TUN 服务启动内核失败".to_string()))
+                };
+            }
+        }
         let resp = self
             .http
             .post(format!("http://127.0.0.1:{port}/start"))
@@ -1388,6 +1423,9 @@ impl ProxyEngine {
     }
 
     async fn helper_stop(&self, port: u16) -> Result<(), String> {
+        if crate::win_net::call_helper_pipe(&crate::helper_proto::HelperPipeRequest::Stop).is_ok() {
+            return Ok(());
+        }
         let resp = self
             .http
             .post(format!("http://127.0.0.1:{port}/stop"))
@@ -1398,6 +1436,46 @@ impl ProxyEngine {
             .map_err(|e| format!("停止 TUN 内核失败: {e}"))?;
         let _ = resp.json::<HelperStopResponse>().await;
         Ok(())
+    }
+
+    /// Toggles the native WFP dynamic-session Kill Switch via `TTunHelper` (or falls back to
+    /// `netsh advfirewall` when running elevated without the helper service).
+    pub async fn set_helper_killswitch(&self, enable: bool) -> Result<(), String> {
+        let req = crate::helper_proto::HelperPipeRequest::KillSwitch(
+            crate::helper_proto::HelperKillSwitchRequest { enable },
+        );
+        if let Ok(raw) = crate::win_net::call_helper_pipe(&req) {
+            if let Ok(body) = serde_json::from_str::<HelperStopResponse>(&raw) {
+                return if body.ok {
+                    Ok(())
+                } else {
+                    Err(body.error.unwrap_or_else(|| "WFP 断流规则操作失败".to_string()))
+                };
+            }
+        }
+        if let Some(sess) = self.active_session().await {
+            if let Some(port) = sess.helper_port {
+                let resp = self
+                    .http
+                    .post(format!("http://127.0.0.1:{port}/killswitch"))
+                    .header("X-T-Helper-Req", "1")
+                    .json(&crate::helper_proto::HelperKillSwitchRequest { enable })
+                    .timeout(Duration::from_secs(3))
+                    .send()
+                    .await
+                    .map_err(|e| format!("请求 WFP 断流保护失败: {e}"))?;
+                let body: HelperStopResponse = resp
+                    .json()
+                    .await
+                    .map_err(|e| format!("解析 WFP 响应失败: {e}"))?;
+                return if body.ok {
+                    Ok(())
+                } else {
+                    Err(body.error.unwrap_or_else(|| "WFP 断流保护失败".to_string()))
+                };
+            }
+        }
+        crate::win_net::set_kill_switch_firewall(enable)
     }
 }
 

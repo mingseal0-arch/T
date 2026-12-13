@@ -27,8 +27,10 @@ jobs:
       - name: Generate T icons
         run: cargo run --manifest-path tools/gen-icons/Cargo.toml --locked
 
-      - name: Run orbsi-core unit tests
-        run: cargo test -p orbsi-core --lib --locked
+      - name: Run orbsi-core and helper unit tests
+        run: |
+          cargo test -p orbsi-core --lib --locked
+          cargo test -p orbsi-helper --locked
 
       - name: Build release binaries
         run: cargo build --release --locked --workspace

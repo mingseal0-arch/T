@@ -1,11 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod pipe;
+#[cfg(windows)]
+mod wfp;
+
+#[cfg(windows)]
 mod win_service {
     use orbsi_core::helper_proto::{
-        HelperPingResponse, HelperStartRequest, HelperStartResponse, HelperStopResponse,
-        HELPER_DISPLAY_NAME, HELPER_INSTALL_DIR_REL, HELPER_PORT_REG_VALUE,
-        HELPER_PROTOCOL_VERSION, HELPER_RUNTIME_REG_SUBKEY, HELPER_SERVICE_NAME,
+        HelperKillSwitchRequest, HelperPingResponse, HelperPipeRequest, HelperStartRequest,
+        HelperStartResponse, HelperStopResponse, HELPER_DISPLAY_NAME, HELPER_INSTALL_DIR_REL,
+        HELPER_PIPE_NAME, HELPER_PORT_REG_VALUE, HELPER_PROTOCOL_VERSION,
+        HELPER_RUNTIME_REG_SUBKEY, HELPER_SERVICE_NAME,
     };
     use std::fs::{self, OpenOptions};
     use std::io::{BufRead, BufReader, Read, Write};
@@ -40,8 +46,8 @@ mod win_service {
         CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
         OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW, SetServiceStatus,
         StartServiceCtrlDispatcherW, StartServiceW, SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS,
-        SERVICE_AUTO_START, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN,
-        SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_RUNNING, SERVICE_START_PENDING,
+        SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+        SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_RUNNING, SERVICE_START_PENDING,
         SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
         SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
     };
@@ -77,6 +83,7 @@ mod win_service {
         core_exe: PathBuf,
         listen_port: u16,
         managed: Mutex<Option<ManagedCore>>,
+        wfp_ks: Mutex<Option<crate::wfp::WfpKillSwitch>>,
         generation: Mutex<u64>,
         shutdown: AtomicBool,
     }
@@ -87,6 +94,40 @@ mod win_service {
             if let Some(mut mc) = guard.take() {
                 let _ = mc.child.kill();
                 let _ = mc.child.wait();
+            }
+        }
+
+        fn set_kill_switch(&self, enable: bool) -> Result<(), String> {
+            let mut ks = self.wfp_ks.lock().unwrap_or_else(|e| e.into_inner());
+            if enable {
+                if ks.is_none() {
+                    *ks = Some(crate::wfp::WfpKillSwitch::engage()?);
+                }
+            } else {
+                *ks = None;
+            }
+            Ok(())
+        }
+
+        fn ping_response(&self) -> HelperPingResponse {
+            let (running, pid) = {
+                let mut guard = self.managed.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(mc) = guard.as_mut() {
+                    if mc.child.try_wait().ok().flatten().is_none() {
+                        (true, Some(mc.child.id()))
+                    } else {
+                        *guard = None;
+                        (false, None)
+                    }
+                } else {
+                    (false, None)
+                }
+            };
+            HelperPingResponse {
+                version: HELPER_PROTOCOL_VERSION,
+                service: HELPER_SERVICE_NAME.to_string(),
+                core_running: running,
+                core_pid: pid,
             }
         }
 
@@ -389,10 +430,21 @@ mod win_service {
             core_exe,
             listen_port: port,
             managed: Mutex::new(None),
+            wfp_ks: Mutex::new(None),
             generation: Mutex::new(0),
             shutdown: AtomicBool::new(false),
         });
         let _ = GLOBAL_STATE.set(Arc::clone(&state));
+
+        let pipe_state = Arc::clone(&state);
+        let pipe_shutdown = Arc::new(AtomicBool::new(false));
+        let pipe_shutdown_ref = Arc::clone(&pipe_shutdown);
+        crate::pipe::spawn_pipe_server(
+            HELPER_PIPE_NAME,
+            &state.owner_sid,
+            pipe_shutdown_ref,
+            move |line| handle_pipe_json(&pipe_state, line),
+        );
 
         // Blocking kernel accept: 0 wakeups/sec at idle, woken instantly via loopback poke on stop.
         while !state.shutdown.load(Ordering::SeqCst) {
@@ -413,8 +465,57 @@ mod win_service {
             }
         }
 
+        pipe_shutdown.store(true, Ordering::SeqCst);
         state.stop_core();
+        let _ = state.set_kill_switch(false);
         clear_runtime_port_reg();
+    }
+
+    fn handle_pipe_json(state: &Arc<ServiceState>, line: &str) -> String {
+        match serde_json::from_str::<HelperPipeRequest>(line) {
+            Ok(HelperPipeRequest::Ping) => {
+                serde_json::to_string(&state.ping_response()).unwrap_or_else(|_| "{}".into())
+            }
+            Ok(HelperPipeRequest::Start(req)) => match state.start_core(&req) {
+                Ok(pid) => serde_json::to_string(&HelperStartResponse {
+                    ok: true,
+                    core_pid: Some(pid),
+                    error: None,
+                })
+                .unwrap_or_default(),
+                Err(err) => serde_json::to_string(&HelperStartResponse {
+                    ok: false,
+                    core_pid: None,
+                    error: Some(err),
+                })
+                .unwrap_or_default(),
+            },
+            Ok(HelperPipeRequest::Stop) => {
+                state.stop_core();
+                serde_json::to_string(&HelperStopResponse {
+                    ok: true,
+                    error: None,
+                })
+                .unwrap_or_default()
+            }
+            Ok(HelperPipeRequest::KillSwitch(ks)) => match state.set_kill_switch(ks.enable) {
+                Ok(()) => serde_json::to_string(&HelperStopResponse {
+                    ok: true,
+                    error: None,
+                })
+                .unwrap_or_default(),
+                Err(err) => serde_json::to_string(&HelperStopResponse {
+                    ok: false,
+                    error: Some(err),
+                })
+                .unwrap_or_default(),
+            },
+            Err(e) => serde_json::to_string(&HelperStopResponse {
+                ok: false,
+                error: Some(format!("无效管道请求: {e}")),
+            })
+            .unwrap_or_default(),
+        }
     }
 
     fn handle_client(state: Arc<ServiceState>, mut stream: TcpStream, peer_addr: SocketAddr) {
@@ -553,6 +654,37 @@ mod win_service {
                 let json = serde_json::to_string(&resp).unwrap_or_default();
                 write_json_response(&mut stream, "200 OK", &json);
             }
+            ("POST", "/killswitch") => {
+                let parsed: Result<HelperKillSwitchRequest, _> = serde_json::from_slice(&body);
+                match parsed {
+                    Ok(req) => match state.set_kill_switch(req.enable) {
+                        Ok(()) => {
+                            let json = serde_json::to_string(&HelperStopResponse {
+                                ok: true,
+                                error: None,
+                            })
+                            .unwrap_or_default();
+                            write_json_response(&mut stream, "200 OK", &json);
+                        }
+                        Err(err) => {
+                            let json = serde_json::to_string(&HelperStopResponse {
+                                ok: false,
+                                error: Some(err),
+                            })
+                            .unwrap_or_default();
+                            write_json_response(&mut stream, "200 OK", &json);
+                        }
+                    },
+                    Err(e) => {
+                        let json = serde_json::to_string(&HelperStopResponse {
+                            ok: false,
+                            error: Some(format!("无效请求体: {e}")),
+                        })
+                        .unwrap_or_default();
+                        write_json_response(&mut stream, "400 Bad Request", &json);
+                    }
+                }
+            }
             _ => {
                 write_json_response(&mut stream, "404 Not Found", r#"{"ok":false}"#);
             }
@@ -610,7 +742,7 @@ mod win_service {
                 disp_name.as_ptr(),
                 SERVICE_ALL_ACCESS,
                 SERVICE_WIN32_OWN_PROCESS,
-                SERVICE_AUTO_START,
+                SERVICE_DEMAND_START,
                 SERVICE_ERROR_NORMAL,
                 bin_w.as_ptr(),
                 std::ptr::null(),
@@ -622,6 +754,17 @@ mod win_service {
             if svc.is_null() {
                 CloseServiceHandle(scm);
                 return Err("注册 TTunHelper 系统服务失败".to_string());
+            }
+            // Grant the non-admin owner SID permission to start/stop TTunHelper on demand (zero UAC).
+            if !owner_sid.trim().is_empty() {
+                let sddl = format!(
+                    "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;RPWPLORC;;;{})",
+                    owner_sid.trim()
+                );
+                let _ = Command::new("sc.exe")
+                    .args(["sdset", HELPER_SERVICE_NAME, &sddl])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
             }
             let started = StartServiceW(svc, 0, std::ptr::null());
             CloseServiceHandle(svc);

@@ -1670,10 +1670,18 @@ impl OrbsiApp {
             }
             Message::ReleaseKillSwitch => {
                 self.kill_switch_engaged = false;
-                match orbsi_core::win_net::set_kill_switch_firewall(false) {
-                    Ok(()) => self.banner_msg = Some((false, "已解除断流保护".to_string())),
-                    Err(e) => self.banner_msg = Some((true, e)),
-                }
+                let engine = self.engine.clone();
+                self.perform(
+                    async move {
+                        let _ = engine.set_helper_killswitch(false).await;
+                        orbsi_core::win_net::set_kill_switch_firewall(false)
+                    },
+                    |res| match res {
+                        Ok(()) => Message::DismissBanner,
+                        Err(_) => Message::DismissBanner,
+                    },
+                );
+                self.banner_msg = Some((false, "已解除断流保护".to_string()));
             }
             Message::ToggleCompactNodes => {
                 self.settings.compact_nodes = !self.settings.compact_nodes;
@@ -2317,11 +2325,7 @@ impl OrbsiApp {
                     self.new_connection_generation();
                     if self.settings.kill_switch {
                         self.kill_switch_engaged = true;
-                        let fw_msg = match orbsi_core::win_net::set_kill_switch_firewall(true) {
-                            Ok(()) => "已触发断流保护（已阻断非局域网出站流量）".to_string(),
-                            Err(e) => e,
-                        };
-                        self.banner_msg = Some((true, fw_msg));
+                        self.banner_msg = Some((true, "已触发断流保护（已阻断非局域网出站流量）".to_string()));
                     }
                     self.conn = ConnState::Error(
                         "sing-box 内核意外退出，已清理并释放 TUN 网卡".to_string(),
@@ -2335,9 +2339,13 @@ impl OrbsiApp {
                     // Actively tear down any hung core/Wintun & flush Windows DNS cache!
                     let engine = self.engine.clone();
                     let operation = engine.reserve_tun_operation();
+                    let engage_ks = self.settings.kill_switch;
                     return self.perform(
                         async move {
                             engine.stop_reserved_tun(operation).await;
+                            if engage_ks {
+                                let _ = engine.set_helper_killswitch(true).await;
+                            }
                         },
                         |_| Message::DisconnectDone,
                     );

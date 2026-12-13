@@ -567,6 +567,79 @@ pub fn current_network_fingerprint() -> u64 {
     0
 }
 
+/// Starts the installed `TTunHelper` service on demand without UAC (requires SDDL `SERVICE_START`
+/// granted during initial installation).
+#[cfg(windows)]
+pub fn start_helper_service_if_installed() -> Result<(), String> {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, StartServiceW, SC_MANAGER_CONNECT,
+        SERVICE_QUERY_STATUS, SERVICE_START,
+    };
+
+    const ERROR_SERVICE_ALREADY_RUNNING: u32 = 1056;
+    let svc_name = to_wide(HELPER_SERVICE_NAME);
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return Err("无法连接 Windows 服务管理器".to_string());
+        }
+        let svc = OpenServiceW(
+            scm,
+            svc_name.as_ptr(),
+            SERVICE_START | SERVICE_QUERY_STATUS,
+        );
+        if svc.is_null() {
+            CloseServiceHandle(scm);
+            return Err("无法打开 TTunHelper 服务（可能未授予按需启动权限）".to_string());
+        }
+        let ok = StartServiceW(svc, 0, std::ptr::null());
+        let err = GetLastError();
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        if ok == 0 && err != ERROR_SERVICE_ALREADY_RUNNING {
+            return Err(format!("按需启动 TTunHelper 失败 (Win32 error {err})"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn start_helper_service_if_installed() -> Result<(), String> {
+    Err("仅支持 Windows".to_string())
+}
+
+/// Sends a single JSON-line request over the DACL-protected `\\.\pipe\TTunHelper` Named Pipe.
+#[cfg(windows)]
+pub fn call_helper_pipe(req: &crate::helper_proto::HelperPipeRequest) -> Result<String, String> {
+    use std::io::{BufRead, BufReader, Write};
+    let payload = serde_json::to_string(req).map_err(|e| format!("序列化管道请求失败: {e}"))?;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(crate::helper_proto::HELPER_PIPE_NAME)
+        .map_err(|e| format!("打开命名管道失败: {e}"))?;
+    file.write_all(payload.as_bytes())
+        .and_then(|_| file.write_all(b"\n"))
+        .and_then(|_| file.flush())
+        .map_err(|e| format!("写入命名管道失败: {e}"))?;
+    let mut reader = BufReader::new(file);
+    let mut resp = String::new();
+    reader
+        .read_line(&mut resp)
+        .map_err(|e| format!("读取命名管道响应失败: {e}"))?;
+    let trimmed = resp.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("命名管道返回空响应".to_string());
+    }
+    Ok(trimmed)
+}
+
+#[cfg(not(windows))]
+pub fn call_helper_pipe(_req: &crate::helper_proto::HelperPipeRequest) -> Result<String, String> {
+    Err("仅支持 Windows".to_string())
+}
+
 #[cfg(windows)]
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

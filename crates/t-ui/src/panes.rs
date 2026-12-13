@@ -2082,7 +2082,7 @@ pub fn settings_modal(s: Style) -> AnyElement {
                                     .h(s.p(27.))
                                     .px(s.p(9.))
                                     .rounded(s.p(7.))
-                                    .bg(p.bg_subtle)
+                                    .bg(p.surface_card)
                                     .border(s.p(1.))
                                     .border_color(p.border)
                                     .items_center()

@@ -432,11 +432,11 @@ fn install_tray(ui: &Ui) {
             a.settings.disclaimer_accepted,
             a.settings.mode,
             a.active_node()
-                .map(|n| (n.name.clone(), a.settings.display_node_name(&n.name))),
+                .map(|n| (n.name.clone(), a.settings.display_node_name(&n.name).to_string())),
             a.nodes
                 .iter()
                 .take(30)
-                .map(|n| (n.name.clone(), a.settings.display_node_name(&n.name)))
+                .map(|n| (n.name.clone(), a.settings.display_node_name(&n.name).to_string()))
                 .collect::<Vec<_>>(),
         )
     });

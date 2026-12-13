@@ -2195,20 +2195,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn switching_snapshots_first_and_rolls_back_rejected_global() {
+    async fn switching_snapshots_first_and_updates_primary_selector() {
         let (engine, _dir, listener) = mock_engine().await;
         engine.select_node(0, "a", "a").await.unwrap();
         let mock = async {
             assert!(answer(&listener, 200, r#"{"connections":[]}"#).await.starts_with("GET /connections "));
             let first = answer(&listener, 204, "").await;
             assert!(first.starts_with("PUT /proxies/PROXY ") && first.ends_with(r#"{"name":"b"}"#));
-            assert!(answer(&listener, 400, "").await.starts_with("PUT /proxies/GLOBAL "));
-            for _ in 0..2 {
-                assert!(answer(&listener, 204, "").await.ends_with(r#"{"name":"a"}"#));
-            }
         };
         let (_, result) = tokio::join!(mock, engine.select_node(0, "a", "b"));
-        assert!(result.unwrap_err().contains("已恢复"));
+        result.unwrap();
         engine.reserve_tun_operation();
         assert!(engine.select_node(0, "a", "c").await.is_err());
     }

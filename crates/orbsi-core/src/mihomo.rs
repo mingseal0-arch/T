@@ -436,7 +436,7 @@ impl ProxyEngine {
                 fs::create_dir_all(&staged_rt)
                     .map_err(|e| format!("创建运行暂存目录失败: {e}"))?;
                 let staged_cfg = staged_rt.join(cfg_filename);
-                let staged_log = staged_rt.join("mihomo.log");
+                let staged_log = staged_rt.join("sing-box.log");
                 (staged_rt, staged_cfg, staged_log)
             } else {
                 (
@@ -1251,9 +1251,9 @@ impl ProxyEngine {
 
     async fn wait_tun_ready(&self, addr: &str, secret: &str, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
-        let url = format!("http://{addr}/configs");
+        let url = format!("http://{addr}/version");
         loop {
-            let core_tun_on = match self
+            let api_ready = match self
                 .http
                 .get(&url)
                 .bearer_auth(secret)
@@ -1261,16 +1261,10 @@ impl ProxyEngine {
                 .send()
                 .await
             {
-                Ok(resp) if resp.status().is_success() => resp
-                    .json::<MihomoConfigStatusResp>()
-                    .await
-                    .ok()
-                    .and_then(|c| c.tun)
-                    .and_then(|t| t.enable)
-                    .unwrap_or(false),
+                Ok(resp) => resp.status().is_success(),
                 _ => false,
             };
-            if core_tun_on && is_tun_adapter_up("T") {
+            if api_ready && is_tun_adapter_up("T") {
                 // Brief settle beat for Windows NLA to finish activating interface DNS & routes
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 return true;
@@ -1283,29 +1277,62 @@ impl ProxyEngine {
     }
 
     #[cfg(windows)]
+    fn installed_helper_needs_upgrade(&self, core_exe: &Path) -> bool {
+        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+        let install_dir = PathBuf::from(pf).join(crate::helper_proto::HELPER_INSTALL_DIR_REL);
+        let installed_core = install_dir.join("sing-box.exe");
+        let installed_helper = install_dir.join("T-helper.exe");
+        if !installed_core.is_file() || !installed_helper.is_file() {
+            return true;
+        }
+        if let Some(bundled_helper) = locate_helper_exe_in(&self.paths) {
+            if let (Ok(a), Ok(b)) = (
+                crate::core_binary::sha256_file(&bundled_helper),
+                crate::core_binary::sha256_file(&installed_helper),
+            ) {
+                if !a.eq_ignore_ascii_case(&b) {
+                    return true;
+                }
+            }
+        }
+        if let (Ok(a), Ok(b)) = (
+            crate::core_binary::sha256_file(core_exe),
+            crate::core_binary::sha256_file(&installed_core),
+        ) {
+            if !a.eq_ignore_ascii_case(&b) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(windows)]
     async fn ensure_helper_if_needed(
         &self,
         core_exe: &Path,
         allow_uac: bool,
     ) -> Result<Option<u16>, String> {
-        // 1. If TTunHelper service is already running & healthy -> use it immediately (0 UAC!)
-        if let HelperServiceState::Running { port } = query_helper_state() {
-            if self.helper_ping(port).await.is_ok() {
-                return Ok(Some(port));
+        let needs_upgrade = self.installed_helper_needs_upgrade(core_exe);
+        // 1. If TTunHelper service is already running & up to date -> use it immediately (0 UAC!)
+        if !needs_upgrade {
+            if let HelperServiceState::Running { port } = query_helper_state() {
+                if self.helper_ping(port).await.is_ok() {
+                    return Ok(Some(port));
+                }
             }
-        }
 
-        // 1b. If installed as SERVICE_DEMAND_START and stopped -> start on demand with 0 UAC!
-        if matches!(query_helper_state(), HelperServiceState::InstalledStopped) {
-            if crate::win_net::start_helper_service_if_installed().is_ok() {
-                let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
-                while tokio::time::Instant::now() < wait_deadline {
-                    if let HelperServiceState::Running { port } = query_helper_state() {
-                        if self.helper_ping(port).await.is_ok() {
-                            return Ok(Some(port));
+            // 1b. If installed as SERVICE_DEMAND_START and stopped -> start on demand with 0 UAC!
+            if matches!(query_helper_state(), HelperServiceState::InstalledStopped) {
+                if crate::win_net::start_helper_service_if_installed().is_ok() {
+                    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+                    while tokio::time::Instant::now() < wait_deadline {
+                        if let HelperServiceState::Running { port } = query_helper_state() {
+                            if self.helper_ping(port).await.is_ok() {
+                                return Ok(Some(port));
+                            }
                         }
+                        tokio::time::sleep(Duration::from_millis(150)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(150)).await;
                 }
             }
         }

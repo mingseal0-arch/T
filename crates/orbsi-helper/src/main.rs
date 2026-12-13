@@ -200,7 +200,7 @@ mod win_service {
 
             self.stop_core();
 
-            let log_path = home_path.join("mihomo.log");
+            let log_path = home_path.join("sing-box.log");
             let log_file = OpenOptions::new()
                 // The unprivileged app creates, truncates and maintains the session log.
                 .create(true)
@@ -720,6 +720,10 @@ mod win_service {
         if normalize_path(core_src) != normalize_path(&dst_core) && !files_identical(core_src, &dst_core) {
             fs::copy(core_src, &dst_core)
                 .map_err(|e| format!("复制 sing-box 内核失败: {e}"))?;
+        }
+        let legacy_mihomo = install_dir.join("mihomo.exe");
+        if legacy_mihomo.is_file() {
+            let _ = fs::remove_file(&legacy_mihomo);
         }
 
         let bin_cmd = format!(

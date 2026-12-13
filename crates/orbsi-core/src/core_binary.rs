@@ -154,14 +154,16 @@ fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub fn current_core_version(paths: &AppPaths) -> String {
-    let manifest_path = paths.core_dir.join("core-manifest.json");
-    if let Ok(raw) = std::fs::read_to_string(&manifest_path) {
-        if let Ok(m) = serde_json::from_str::<CoreManifest>(&raw) {
-            return m.version;
-        }
-    }
     if let Ok(core) = locate_and_verify_core(paths) {
         return core.version;
+    }
+    let manifest_path = paths.core_dir.join("core-manifest.json");
+    if paths.core_dir.join("sing-box.exe").is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&manifest_path) {
+            if let Ok(m) = serde_json::from_str::<CoreManifest>(&raw) {
+                return m.version;
+            }
+        }
     }
     "未安装".to_string()
 }

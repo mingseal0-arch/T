@@ -61,6 +61,9 @@ jobs:
           Set-Content -LiteralPath "core/core-manifest.json" -Value $manifest -Encoding UTF8
           Write-Host "Fetched sing-box $($rel.tag_name) ($size bytes, sha256=$hash)"
 
+      - name: Validate generated sing-box configs with sing-box.exe
+        run: cargo test -p orbsi-core --lib real_singbox_binary_validates_generated_runtime_configs --locked
+
       - name: Sign binaries (if SIGNING_PFX_B64 secret is configured)
         shell: pwsh
         env:

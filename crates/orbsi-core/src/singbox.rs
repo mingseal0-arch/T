@@ -62,10 +62,6 @@ pub fn build_singbox_runtime_config(
             "type": "direct",
             "tag": "direct"
         }),
-        json!({
-            "type": "block",
-            "tag": "block"
-        }),
     ];
     full_outbounds.extend(outbounds);
 
@@ -118,53 +114,36 @@ pub fn build_singbox_runtime_config(
         }));
     }
 
-    let direct_dns_addr = opts
-        .direct_dns
-        .first()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("system"))
-        .unwrap_or("local")
-        .to_string();
+    let direct_dns_server = build_singbox_dns_server(
+        "dns-direct",
+        opts.direct_dns.first().map(String::as_str),
+        None,
+        None,
+        true,
+    );
+    let proxy_dns_server = build_singbox_dns_server(
+        "dns-proxy",
+        opts.proxy_dns.first().map(String::as_str),
+        Some(&primary_group),
+        Some("dns-direct"),
+        false,
+    );
 
-    let proxy_dns_addr = opts
-        .proxy_dns
-        .first()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("https://dns.google/dns-query")
-        .to_string();
-
-    let mut dns_servers = vec![
-        json!({
-            "tag": "dns-proxy",
-            "address": proxy_dns_addr,
-            "detour": primary_group
-        }),
-        json!({
-            "tag": "dns-direct",
-            "address": direct_dns_addr,
-            "detour": "direct"
-        }),
-        json!({
-            "tag": "dns-block",
-            "address": "rcode://success"
-        }),
-    ];
+    let mut dns_servers = vec![proxy_dns_server, direct_dns_server];
     if opts.dns_strategy == DnsStrategy::FakeIp {
         dns_servers.push(json!({
             "tag": "dns-fakeip",
-            "address": "fakeip"
+            "type": "fakeip",
+            "inet4_range": "198.18.0.0/15"
         }));
     }
 
-    let mut dns_rules = vec![json!({
-        "outbound": "any",
-        "server": "dns-direct"
-    })];
+    let mut dns_rules: Vec<JsonValue> = Vec::new();
     if !opts.ipv6 {
         dns_rules.push(json!({
             "query_type": ["AAAA"],
-            "server": "dns-block"
+            "action": "predefined",
+            "rcode": "NOERROR"
         }));
     }
     let use_srs = opts.use_global_rules && opts.tun_enable && opts.mode == ProxyMode::Rule;
@@ -190,19 +169,19 @@ pub fn build_singbox_runtime_config(
         route_rules.push(json!({
             "network": "udp",
             "port": [3478, 5349, 19302, 19303, 19304, 19305],
-            "outbound": "block"
+            "action": "reject"
         }));
     }
     if opts.anti_dns_leak {
         route_rules.push(json!({
             "port": [853],
-            "outbound": "block"
+            "action": "reject"
         }));
     }
     if opts.anti_ip_leak && !opts.ipv6 {
         route_rules.push(json!({
             "ip_cidr": ["2000::/3"],
-            "outbound": "block"
+            "action": "reject"
         }));
     }
 
@@ -241,7 +220,7 @@ pub fn build_singbox_runtime_config(
         }));
         route_rules.push(json!({
             "rule_set": ["geosite-ads"],
-            "outbound": "block"
+            "action": "reject"
         }));
         route_rules.push(json!({
             "rule_set": ["geosite-cn", "geoip-cn"],
@@ -269,18 +248,13 @@ pub fn build_singbox_runtime_config(
         "strategy".into(),
         JsonValue::String(if opts.ipv6 { "prefer_ipv4" } else { "ipv4_only" }.into()),
     );
-    if opts.dns_strategy == DnsStrategy::FakeIp {
-        dns_obj.insert(
-            "fakeip".into(),
-            json!({
-                "enabled": true,
-                "inet4_range": "198.18.0.0/15"
-            }),
-        );
-    }
 
     let mut route_obj = Map::new();
     route_obj.insert("auto_detect_interface".into(), JsonValue::Bool(true));
+    route_obj.insert(
+        "default_domain_resolver".into(),
+        JsonValue::String("dns-direct".into()),
+    );
     route_obj.insert("rules".into(), JsonValue::Array(route_rules));
     route_obj.insert("final".into(), JsonValue::String(default_final.to_string()));
     if !rule_sets.is_empty() {
@@ -313,6 +287,69 @@ pub fn build_singbox_runtime_config(
         primary_group,
         nodes,
     })
+}
+
+fn build_singbox_dns_server(
+    tag: &str,
+    raw: Option<&str>,
+    detour: Option<&str>,
+    domain_resolver: Option<&str>,
+    default_local: bool,
+) -> JsonValue {
+    let trimmed = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("system"));
+    let mut obj = Map::new();
+    obj.insert("tag".into(), JsonValue::String(tag.into()));
+
+    match trimmed {
+        None if default_local => {
+            obj.insert("type".into(), JsonValue::String("local".into()));
+        }
+        None => {
+            obj.insert("type".into(), JsonValue::String("https".into()));
+            obj.insert("server".into(), JsonValue::String("dns.google".into()));
+        }
+        Some(s) if s.starts_with("https://") => {
+            obj.insert("type".into(), JsonValue::String("https".into()));
+            if let Ok(u) = url::Url::parse(s) {
+                if let Some(host) = u.host_str() {
+                    obj.insert("server".into(), JsonValue::String(host.to_string()));
+                }
+                let path = u.path();
+                if !path.is_empty() && path != "/dns-query" {
+                    obj.insert("path".into(), JsonValue::String(path.to_string()));
+                }
+            } else {
+                obj.insert("server".into(), JsonValue::String("dns.google".into()));
+            }
+        }
+        Some(s) if s.starts_with("tls://") => {
+            obj.insert("type".into(), JsonValue::String("tls".into()));
+            let host = s.trim_start_matches("tls://").split('/').next().unwrap_or("8.8.8.8");
+            obj.insert("server".into(), JsonValue::String(host.to_string()));
+        }
+        Some(s) if s.starts_with("quic://") => {
+            obj.insert("type".into(), JsonValue::String("quic".into()));
+            let host = s.trim_start_matches("quic://").split('/').next().unwrap_or("dns.alidns.com");
+            obj.insert("server".into(), JsonValue::String(host.to_string()));
+        }
+        Some(s) => {
+            obj.insert("type".into(), JsonValue::String("udp".into()));
+            let host = s.split('#').next().unwrap_or(s).trim();
+            obj.insert("server".into(), JsonValue::String(host.to_string()));
+        }
+    }
+
+    if let Some(d) = detour {
+        obj.insert("detour".into(), JsonValue::String(d.into()));
+    }
+    if let Some(dr) = domain_resolver {
+        if obj.get("server").and_then(|v| v.as_str()).is_some_and(|s| s.parse::<std::net::IpAddr>().is_err()) {
+            obj.insert("domain_resolver".into(), JsonValue::String(dr.into()));
+        }
+    }
+    JsonValue::Object(obj)
 }
 
 fn append_user_route_rules(out: &mut Vec<JsonValue>, entries: &[String], target: &str) {
@@ -611,15 +648,15 @@ proxies:
         let parsed: JsonValue = serde_json::from_str(&res.json).unwrap();
         assert_eq!(parsed["inbounds"][0]["stack"].as_str(), Some("gvisor"));
         assert_eq!(parsed["inbounds"][0]["mtu"].as_u64(), Some(9000));
-        assert_eq!(parsed["dns"]["fakeip"]["enabled"].as_bool(), Some(true));
+        assert_eq!(parsed["dns"]["servers"][2]["type"].as_str(), Some("fakeip"));
         assert_eq!(
             parsed["experimental"]["clash_api"]["external_controller"].as_str(),
             Some("127.0.0.1:19090")
         );
         assert_eq!(parsed["outbounds"][0]["type"].as_str(), Some("selector"));
-        assert_eq!(parsed["outbounds"][3]["type"].as_str(), Some("vless"));
-        assert_eq!(parsed["outbounds"][3]["tls"]["reality"]["enabled"].as_bool(), Some(true));
-        assert_eq!(parsed["outbounds"][4]["type"].as_str(), Some("hysteria2"));
+        assert_eq!(parsed["outbounds"][2]["type"].as_str(), Some("vless"));
+        assert_eq!(parsed["outbounds"][2]["tls"]["reality"]["enabled"].as_bool(), Some(true));
+        assert_eq!(parsed["outbounds"][3]["type"].as_str(), Some("hysteria2"));
     }
 
     #[test]
@@ -648,10 +685,70 @@ proxies:
         let parsed: JsonValue = serde_json::from_str(&res.json).unwrap();
         assert_eq!(parsed["inbounds"][1]["type"].as_str(), Some("mixed"));
         assert_eq!(parsed["inbounds"][1]["listen_port"].as_u64(), Some(7897));
-        assert_eq!(parsed["outbounds"][3]["multiplex"]["enabled"].as_bool(), Some(true));
-        assert_eq!(parsed["outbounds"][3]["tls"]["fragment"].as_bool(), Some(true));
+        assert_eq!(parsed["outbounds"][2]["multiplex"]["enabled"].as_bool(), Some(true));
+        assert_eq!(parsed["outbounds"][2]["tls"]["fragment"].as_bool(), Some(true));
         assert_eq!(parsed["route"]["rule_set"].as_array().map(|a| a.len()), Some(3));
-        assert_eq!(parsed["dns"]["rules"][1]["query_type"][0].as_str(), Some("AAAA"));
-        assert_eq!(parsed["dns"]["rules"][1]["server"].as_str(), Some("dns-block"));
+        assert_eq!(parsed["dns"]["rules"][0]["query_type"][0].as_str(), Some("AAAA"));
+        assert_eq!(parsed["dns"]["rules"][0]["action"].as_str(), Some("predefined"));
+    }
+
+    #[test]
+    fn real_singbox_binary_validates_generated_runtime_configs() {
+        let sb = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("core/sing-box.exe");
+        if !sb.is_file() {
+            return;
+        }
+        let yaml = r#"
+proxies:
+  - { name: JP-VLESS, type: vless, server: 1.2.3.4, port: 443, uuid: 11111111-1111-1111-1111-111111111111, tls: true, servername: example.com }
+  - { name: US-HY2, type: hysteria2, server: 5.6.7.8, port: 443, password: secret, sni: hy.example.com }
+"#;
+        let tmp_dir = std::env::temp_dir().join(format!("t-singbox-check-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        for (dns_strategy, use_global) in [
+            (DnsStrategy::RedirHost, true),
+            (DnsStrategy::FakeIp, true),
+            (DnsStrategy::RedirHost, false),
+        ] {
+            let opts = RuntimeConfigOptions {
+                controller_addr: "127.0.0.1:0".into(),
+                controller_secret: "tok".into(),
+                mode: ProxyMode::Rule,
+                tun_enable: true,
+                dns_strategy,
+                use_global_rules: use_global,
+                anti_webrtc: true,
+                anti_dns_leak: true,
+                anti_ip_leak: true,
+                enable_local_proxy: true,
+                enable_mux: true,
+                ..Default::default()
+            };
+            let res = build_singbox_runtime_config(yaml, &opts).unwrap();
+            let cfg_path = tmp_dir.join(format!("cfg_{dns_strategy:?}_{use_global}.json"));
+            std::fs::write(&cfg_path, res.json.as_bytes()).unwrap();
+            let out = std::process::Command::new(&sb)
+                .arg("check")
+                .arg("-c")
+                .arg(&cfg_path)
+                .arg("-D")
+                .arg(&tmp_dir)
+                .output()
+                .expect("run sing-box check");
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.status.success(),
+                "sing-box check failed:\n{combined}\nJSON:\n{}",
+                res.json
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

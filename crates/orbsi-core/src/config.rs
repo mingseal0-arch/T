@@ -479,7 +479,7 @@ impl AppPaths {
     }
 
     pub fn runtime_log_path(&self) -> PathBuf {
-        self.runtime_dir.join("mihomo.log")
+        self.runtime_dir.join("sing-box.log")
     }
 
     pub fn load_settings(&self) -> AppSettings {

@@ -409,6 +409,7 @@ impl AppPaths {
         use std::io::Write;
         let mut file = tempfile::NamedTempFile::new_in(&self.profiles_dir).map_err(|e| format!("创建配置临时文件失败: {e}"))?;
         file.write_all(yaml.as_bytes()).map_err(|e| format!("写入配置失败: {e}"))?;
+        let _ = file.as_file().sync_all();
         Ok(StagedProfileYaml { pending: file.into_temp_path(), destination: self.profile_yaml_path(id) })
     }
 
@@ -584,8 +585,8 @@ impl AppPaths {
     pub fn remove_profile(&self, id: &str) -> Result<Vec<ProfileMeta>, String> {
         let mut profiles = self.load_profiles();
         profiles.retain(|p| p.id != id);
-        let _ = fs::remove_file(self.profile_yaml_path(id));
         self.save_profiles_index(&profiles)?;
+        let _ = fs::remove_file(self.profile_yaml_path(id));
         Ok(profiles)
     }
 }

@@ -194,7 +194,16 @@ fn is_newer_version(current: &str, latest: &str) -> bool {
         return false;
     }
     match (parse_semver_tuple(cur), parse_semver_tuple(lat)) {
-        (Some(c), Some(l)) => l > c,
+        (Some(c), Some(l)) => {
+            if l != c {
+                l > c
+            } else {
+                // Stable release (no `-prerelease`) is newer than a pre-release of the same version.
+                let cur_pre = cur.contains('-');
+                let lat_pre = lat.contains('-');
+                cur_pre && !lat_pre
+            }
+        }
         _ => true,
     }
 }
@@ -324,7 +333,10 @@ pub async fn download_and_install_singbox(
             let script = format!(
                 "Expand-Archive -LiteralPath '{zip_escaped}' -DestinationPath '{ext_escaped}' -Force"
             );
-            let out = std::process::Command::new("powershell")
+            let ps_exe = std::env::var_os("SystemRoot")
+                .map(|r| PathBuf::from(r).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"));
+            let out = std::process::Command::new(&ps_exe)
                 .args(["-NoProfile", "-Command", &script])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output()
@@ -368,9 +380,9 @@ fn find_exe_recursive(dir: &Path) -> Option<PathBuf> {
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_file()
-            && p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("sing-box.exe"))
         {
             return Some(p);
         }

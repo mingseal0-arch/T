@@ -64,14 +64,16 @@ pub fn current_user_sid() -> Result<String, String> {
             CloseHandle(token);
             return Err("无法读取当前用户 SID 长度".to_string());
         }
-        let mut buf = vec![0u8; needed as usize];
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+        let buf_bytes = (buf.len() * 8) as u32;
         if GetTokenInformation(
             token,
             TokenUser,
             buf.as_mut_ptr() as *mut _,
-            needed,
+            buf_bytes,
             &mut needed,
         ) == 0
+            || (needed as usize) < std::mem::size_of::<TOKEN_USER>()
         {
             CloseHandle(token);
             return Err("读取当前用户令牌信息失败".to_string());
@@ -415,16 +417,21 @@ pub fn clear_system_proxy() -> Result<(), String> {
 /// in <1ms with zero subprocess spawn, preventing stale pre-TUN or post-TUN DNS records.
 #[cfg(windows)]
 pub fn flush_windows_dns_cache() {
-    use windows_sys::Win32::Foundation::FreeLibrary;
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE};
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(lp_lib_file_name: *const u16, h_file: HANDLE, dw_flags: u32) -> HMODULE;
+    }
     type DnsFlushFn = unsafe extern "system" fn() -> i32;
     let dll = to_wide("dnsapi.dll");
     unsafe {
-        let module = LoadLibraryW(dll.as_ptr());
+        let module = LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
         if module.is_null() {
             return;
         }
-        if let Some(proc_fn) = GetProcAddress(module, b"DnsFlushResolverCache\0".as_ptr()) {
+        if let Some(proc_fn) = GetProcAddress(module, c"DnsFlushResolverCache".as_ptr() as *const u8) {
             let flush: DnsFlushFn = std::mem::transmute(proc_fn);
             let _ = flush();
         }
@@ -539,10 +546,14 @@ pub fn set_kill_switch_firewall(enable: bool) -> Result<(), String> {
     const RULE_NAME_V4: &str = "T-KillSwitch-Block";
     const RULE_NAME_V6: &str = "T-KillSwitch-Block-V6";
 
+    let netsh_exe = std::env::var_os("SystemRoot")
+        .map(|r| std::path::PathBuf::from(r).join(r"System32\netsh.exe"))
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\netsh.exe"));
+
     // Always clean up any previous rules first so state stays idempotent.
     let mut delete_denied = false;
     for rule in [RULE_NAME_V4, RULE_NAME_V6] {
-        if let Ok(out) = std::process::Command::new("netsh")
+        if let Ok(out) = std::process::Command::new(&netsh_exe)
             .args(["advfirewall", "firewall", "delete", "rule", &format!("name={rule}")])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -572,7 +583,7 @@ pub fn set_kill_switch_firewall(enable: bool) -> Result<(), String> {
     }
 
     // Block outbound IPv4 traffic to non-LAN/non-loopback public ranges while keeping LAN & local helper reachable.
-    let out = std::process::Command::new("netsh")
+    let out = std::process::Command::new(&netsh_exe)
         .args([
             "advfirewall",
             "firewall",
@@ -593,7 +604,7 @@ pub fn set_kill_switch_firewall(enable: bool) -> Result<(), String> {
         return Err(format!("添加防火墙断流规则失败: {}{}", stdout.trim(), stderr.trim()));
     }
     // Also block public IPv6 unicast (`2000::/3`) so IPv6 does not leak past the fallback Kill Switch.
-    let _ = std::process::Command::new("netsh")
+    let out_v6 = std::process::Command::new(&netsh_exe)
         .args([
             "advfirewall",
             "firewall",
@@ -606,7 +617,17 @@ pub fn set_kill_switch_firewall(enable: bool) -> Result<(), String> {
             "enable=yes",
         ])
         .creation_flags(CREATE_NO_WINDOW)
-        .output();
+        .output()
+        .map_err(|e| format!("执行 netsh (IPv6) 失败: {e}"))?;
+    if !out_v6.status.success() {
+        let stderr = String::from_utf8_lossy(&out_v6.stderr);
+        let stdout = String::from_utf8_lossy(&out_v6.stdout);
+        return Err(format!(
+            "添加 IPv6 防火墙断流规则失败: {}{}",
+            stdout.trim(),
+            stderr.trim()
+        ));
+    }
     Ok(())
 }
 
@@ -691,15 +712,22 @@ pub fn current_network_fingerprint() -> u64 {
                 let family = row.Address.si_family;
                 if family == AF_INET {
                     let addr = row.Address.Ipv4.sin_addr.S_un.S_addr;
-                    // Ignore loopback 127.x.x.x and TUN 172.19.0.x / 198.18.x.x
+                    // Ignore loopback 127.x.x.x and TUN 172.19.x.x / 198.18.x.x
                     let octets = addr.to_ne_bytes();
-                    if octets[0] == 127 || (octets[0] == 198 && octets[1] == 18) {
+                    if octets[0] == 127
+                        || (octets[0] == 172 && octets[1] == 19)
+                        || (octets[0] == 198 && octets[1] == 18)
+                    {
                         continue;
                     }
                     octets.hash(&mut hasher);
                 } else if family == AF_INET6 {
                     let bytes = row.Address.Ipv6.sin6_addr.u.Byte;
-                    if bytes == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] {
+                    // Ignore ::1, link-local fe80::/10, and sing-box TUN fdfe:dcba::/32
+                    if bytes == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+                        || (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80)
+                        || (bytes[0] == 0xfd && bytes[1] == 0xfe && bytes[2] == 0xdc && bytes[3] == 0xba)
+                    {
                         continue;
                     }
                     bytes.hash(&mut hasher);

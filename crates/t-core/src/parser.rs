@@ -271,12 +271,20 @@ fn singbox_outbound_to_mihomo(ob: &serde_json::Value, idx: usize) -> Option<Mapp
             m.insert("type".into(), "ss".into());
             m.insert("cipher".into(), ob.get("method")?.as_str()?.into());
             m.insert("password".into(), ob.get("password")?.as_str()?.into());
+            if let Some(plugin) = ob.get("plugin").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                m.insert("plugin".into(), plugin.into());
+            }
+            if let Some(po) = ob.get("plugin_opts").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                m.insert("plugin-opts".into(), po.into());
+            }
         }
         _ => return None,
     }
 
     if let Some(tls) = ob.get("tls").and_then(|v| v.as_object()) {
-        if tls.get("enabled").and_then(|v| v.as_bool()) == Some(true) {
+        if tls.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+            m.insert("tls".into(), Value::Bool(false));
+        } else if tls.get("enabled").and_then(|v| v.as_bool()) == Some(true) {
             m.insert("tls".into(), Value::Bool(true));
             if let Some(sni) = tls.get("server_name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                 if kind == "trojan" {
@@ -297,11 +305,12 @@ fn singbox_outbound_to_mihomo(ob: &serde_json::Value, idx: usize) -> Option<Mapp
                     m.insert("alpn".into(), Value::Sequence(list));
                 }
             }
-            if let Some(fp) = tls
-                .get("utls")
-                .and_then(|u| u.get("fingerprint"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
+            if let Some(utls) = tls.get("utls").and_then(|u| u.as_object())
+                && utls.get("enabled").and_then(|v| v.as_bool()) != Some(false)
+                && let Some(fp) = utls
+                    .get("fingerprint")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
             {
                 m.insert("client-fingerprint".into(), fp.into());
             }
@@ -323,11 +332,58 @@ fn singbox_outbound_to_mihomo(ob: &serde_json::Value, idx: usize) -> Option<Mapp
     if let Some(tr) = ob.get("transport").and_then(|v| v.as_object()) {
         if let Some(t) = tr.get("type").and_then(|v| v.as_str()) {
             match t {
-                "ws" => {
+                "ws" | "httpupgrade" => {
                     m.insert("network".into(), "ws".into());
                     let mut ws = Mapping::new();
                     if let Some(path) = tr.get("path").and_then(|v| v.as_str()) {
                         ws.insert("path".into(), path.into());
+                    }
+                    if t == "httpupgrade" {
+                        ws.insert("v2ray-http-upgrade".into(), Value::Bool(true));
+                    }
+                    let mut hmap = Mapping::new();
+                    if let Some(hdrs) = tr.get("headers").and_then(|v| v.as_object()) {
+                        for (k, v) in hdrs {
+                            if let Some(vs) = v.as_str() {
+                                hmap.insert(k.clone().into(), vs.into());
+                            }
+                        }
+                    }
+                    if let Some(host) = tr.get("host").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        if !hmap.contains_key(Value::String("Host".into())) {
+                            hmap.insert("Host".into(), host.into());
+                        }
+                    }
+                    if !hmap.is_empty() {
+                        ws.insert("headers".into(), Value::Mapping(hmap));
+                    }
+                    if let Some(ed) = tr.get("max_early_data").and_then(|v| v.as_u64()) {
+                        ws.insert("max-early-data".into(), Value::Number(ed.into()));
+                    }
+                    if let Some(edh) = tr.get("early_data_header_name").and_then(|v| v.as_str()) {
+                        ws.insert("early-data-header-name".into(), edh.into());
+                    }
+                    if !ws.is_empty() {
+                        m.insert("ws-opts".into(), Value::Mapping(ws));
+                    }
+                }
+                "http" => {
+                    m.insert("network".into(), "http".into());
+                    let mut ho = Mapping::new();
+                    if let Some(path) = tr.get("path").and_then(|v| v.as_str()) {
+                        ho.insert("path".into(), path.into());
+                    }
+                    if let Some(hosts) = tr.get("host").and_then(|v| v.as_array()) {
+                        let list: Vec<Value> = hosts
+                            .iter()
+                            .filter_map(|v| v.as_str().map(|s| Value::String(s.to_string())))
+                            .collect();
+                        if !list.is_empty() {
+                            ho.insert("host".into(), Value::Sequence(list));
+                        }
+                    }
+                    if let Some(method) = tr.get("method").and_then(|v| v.as_str()) {
+                        ho.insert("method".into(), method.into());
                     }
                     if let Some(hdrs) = tr.get("headers").and_then(|v| v.as_object()) {
                         let mut hmap = Mapping::new();
@@ -337,11 +393,11 @@ fn singbox_outbound_to_mihomo(ob: &serde_json::Value, idx: usize) -> Option<Mapp
                             }
                         }
                         if !hmap.is_empty() {
-                            ws.insert("headers".into(), Value::Mapping(hmap));
+                            ho.insert("headers".into(), Value::Mapping(hmap));
                         }
                     }
-                    if !ws.is_empty() {
-                        m.insert("ws-opts".into(), Value::Mapping(ws));
+                    if !ho.is_empty() {
+                        m.insert("http-opts".into(), Value::Mapping(ho));
                     }
                 }
                 "grpc" => {
@@ -2138,7 +2194,27 @@ fn insert_transport_opts(
             }
         }
         "h2" | "http" => {
-            m.insert("network".into(), network.to_ascii_lowercase().into());
+            let net_lower = network.to_ascii_lowercase();
+            m.insert("network".into(), net_lower.as_str().into());
+            let mut ho = Mapping::new();
+            if let Some(p) = path.filter(|s| !s.is_empty()) {
+                ho.insert("path".into(), p.into());
+            }
+            if let Some(h) = host.filter(|s| !s.is_empty()) {
+                let hosts: Vec<Value> = h
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| Value::String(s.to_string()))
+                    .collect();
+                if !hosts.is_empty() {
+                    ho.insert("host".into(), Value::Sequence(hosts));
+                }
+            }
+            if !ho.is_empty() {
+                let key = if net_lower == "h2" { "h2-opts" } else { "http-opts" };
+                m.insert(key.into(), Value::Mapping(ho));
+            }
         }
         _ => {}
     }
@@ -2216,16 +2292,21 @@ fn parse_single_uri(line: &str, idx: usize) -> Option<Mapping> {
         return Some(m);
     }
 
-    // Support legacy full-base64 Shadowsocks URIs: ss://<base64(method:pass@host:port)>#name
+    // Support legacy full-base64 Shadowsocks URIs: ss://<base64(method:pass@host:port)>[?plugin=...]#name
     if line.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("ss://")) {
         let rest = &line[5..];
-        let (main_part, frag_part) = rest.split_once('#').unwrap_or((rest, ""));
+        let (main_with_query, frag_part) = rest.split_once('#').unwrap_or((rest, ""));
+        let (main_part, query_part) = main_with_query
+            .split_once('?')
+            .unwrap_or((main_with_query, ""));
         if !main_part.contains('@') {
             if let Some(decoded) = try_decode_base64_text(main_part) {
                 if let Some((creds, host_port)) = decoded.rsplit_once('@') {
                     if let Some((cipher, password)) = creds.split_once(':') {
                         if let Some((host, port_str)) = host_port.rsplit_once(':') {
-                            if let Ok(port) = port_str.parse::<u64>() {
+                            if let Ok(port) = port_str.parse::<u16>()
+                                && port > 0
+                            {
                                 let name = if frag_part.is_empty() {
                                     format!("SS {idx:02}")
                                 } else {
@@ -2239,6 +2320,16 @@ fn parse_single_uri(line: &str, idx: usize) -> Option<Mapping> {
                                 m.insert("cipher".into(), cipher.into());
                                 m.insert("password".into(), password.into());
                                 m.insert("udp".into(), Value::Bool(true));
+                                if !query_part.is_empty() {
+                                    for pair in query_part.split('&') {
+                                        if let Some((k, v)) = pair.split_once('=')
+                                            && k.eq_ignore_ascii_case("plugin")
+                                        {
+                                            let decoded_plugin = percent_decode_simple(v);
+                                            apply_ss_plugin_param(&mut m, &decoded_plugin);
+                                        }
+                                    }
+                                }
                                 return Some(m);
                             }
                         }
@@ -2338,7 +2429,19 @@ fn parse_single_uri(line: &str, idx: usize) -> Option<Mapping> {
                     .filter(|s| !s.trim().is_empty()).unwrap_or(fragment);
                 (name, decode(url.username())?)
             } else {
-                (fragment, percent_decode_simple(url.username()))
+                let pw = if let Some(pass) = url.password() {
+                    format!(
+                        "{}:{}",
+                        percent_decode_simple(url.username()),
+                        percent_decode_simple(pass)
+                    )
+                } else {
+                    percent_decode_simple(url.username())
+                };
+                if pw.is_empty() || port == 0 {
+                    return None;
+                }
+                (fragment, pw)
             };
             m.insert("name".into(), name.into());
             m.insert("type".into(), scheme.as_str().into());
@@ -2380,19 +2483,33 @@ fn parse_single_uri(line: &str, idx: usize) -> Option<Mapping> {
             Some(m)
         }
         "hysteria2" | "hy2" => {
+            let pw = if let Some(pass) = url.password() {
+                format!(
+                    "{}:{}",
+                    percent_decode_simple(url.username()),
+                    percent_decode_simple(pass)
+                )
+            } else {
+                percent_decode_simple(url.username())
+            };
+            if pw.is_empty() || port == 0 {
+                return None;
+            }
             let mut m = Mapping::new();
             m.insert("name".into(), fragment.into());
             m.insert("type".into(), "hysteria2".into());
             m.insert("server".into(), host.into());
             m.insert("port".into(), Value::Number(port.into()));
-            m.insert("password".into(), percent_decode_simple(url.username()).into());
+            m.insert("password".into(), pw.into());
             if let Some(sni) = query_get("sni") {
                 m.insert("sni".into(), sni.into());
             }
             if let Some(mport) = query_get("mport") {
                 m.insert("ports".into(), mport.into());
             }
-            if let Some(obfs) = query_get("obfs") {
+            if let Some(obfs) = query_get("obfs")
+                && !obfs.eq_ignore_ascii_case("none")
+            {
                 m.insert("obfs".into(), obfs.into());
                 if let Some(obfs_pw) = query_get("obfs-password") {
                     m.insert("obfs-password".into(), obfs_pw.into());
@@ -2413,12 +2530,16 @@ fn parse_single_uri(line: &str, idx: usize) -> Option<Mapping> {
             Some(m)
         }
         "tuic" => {
+            let uuid = percent_decode_simple(url.username());
+            if uuid.is_empty() || port == 0 {
+                return None;
+            }
             let mut m = Mapping::new();
             m.insert("name".into(), fragment.into());
             m.insert("type".into(), "tuic".into());
             m.insert("server".into(), host.into());
             m.insert("port".into(), Value::Number(port.into()));
-            m.insert("uuid".into(), percent_decode_simple(url.username()).into());
+            m.insert("uuid".into(), uuid.into());
             if let Some(pw) = url.password() {
                 m.insert("password".into(), percent_decode_simple(pw).into());
             }
@@ -2468,9 +2589,32 @@ fn parse_single_uri(line: &str, idx: usize) -> Option<Mapping> {
             m.insert("cipher".into(), cipher.into());
             m.insert("password".into(), password.into());
             m.insert("udp".into(), Value::Bool(true));
+            if let Some(plugin) = query_get("plugin") {
+                apply_ss_plugin_param(&mut m, &plugin);
+            }
             Some(m)
         }
         _ => None,
+    }
+}
+
+fn apply_ss_plugin_param(m: &mut Mapping, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let (plugin_name, opts_str) = match trimmed.split_once(';') {
+        Some((name, rest)) => (name.trim(), Some(rest.trim())),
+        None => (trimmed, None),
+    };
+    if plugin_name.is_empty() {
+        return;
+    }
+    m.insert("plugin".into(), plugin_name.into());
+    if let Some(opts) = opts_str
+        && !opts.is_empty()
+    {
+        m.insert("plugin-opts".into(), opts.into());
     }
 }
 

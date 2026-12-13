@@ -99,15 +99,24 @@ procedure StopRunningT(const Dir: string);
 var
   ExePath: string;
   ResultCode: Integer;
+  Retries: Integer;
 begin
   ExePath := AddBackslash(Dir) + '{#AppExe}';
   if FileExists(ExePath) then
   begin
     Exec(ExePath, '--quit', Dir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
-  // Stop TUN helper service if installed so sing-box.exe / T-helper.exe release cleanly
-  Exec(ExpandConstant('{sys}\sc.exe'), 'stop TTunHelper', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(400);
+  // Stop TUN helper service if installed and wait up to ~5s for sing-box.exe / T-helper.exe to exit cleanly
+  if Exec(ExpandConstant('{sys}\sc.exe'), 'stop TTunHelper', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    for Retries := 1 to 25 do
+    begin
+      if not Exec(ExpandConstant('{sys}\cmd.exe'), '/C sc.exe query TTunHelper | findstr /C:"RUNNING" /C:"STOP_PENDING"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+        break;
+      Sleep(200);
+    end;
+  end;
+  Sleep(250);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -119,15 +128,29 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: string;
+  HelperExe: string;
   ResultCode: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
     StopRunningT(ExpandConstant('{app}'));
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'T');
-    if IsAdminInstallMode then
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Orbsi');
+    // Remove TTunHelper LocalSystem service even on per-user uninstalls (prompting UAC once if needed)
+    if Exec(ExpandConstant('{sys}\sc.exe'), 'query TTunHelper', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
     begin
-      Exec(ExpandConstant('{sys}\sc.exe'), 'delete TTunHelper', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      if IsAdminInstallMode then
+      begin
+        Exec(ExpandConstant('{sys}\sc.exe'), 'delete TTunHelper', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      end
+      else
+      begin
+        HelperExe := ExpandConstant('{app}\T-helper.exe');
+        if FileExists(HelperExe) then
+          ShellExec('runas', HelperExe, '--uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+        else
+          ShellExec('runas', ExpandConstant('{sys}\sc.exe'), 'delete TTunHelper', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      end;
     end;
   end
   else if CurUninstallStep = usPostUninstall then

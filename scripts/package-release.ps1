@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
-    Builds and packages both Orbsi Windows x64 distributions into dist\:
-      1) dist\Orbsi-<version>-x64-portable.zip  (green portable edition with data\ folder)
-      2) dist\Orbsi-<version>-x64-setup.exe     (Inno Setup 6 lzma2/ultra64 installer)
+    Builds and packages both T Windows x64 distributions into dist\:
+      1) dist\T-<version>-x64-portable.zip  (green portable edition with data\ folder)
+      2) dist\T-<version>-x64-setup.exe     (Inno Setup 6 lzma2/ultra64 installer)
       3) dist\SHA256SUMS.txt & dist\release-manifest.json (GitHub Releases metadata)
 
 .EXAMPLE
@@ -20,7 +20,7 @@ $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 
 $root = Split-Path -Parent $PSScriptRoot
 $dist = if ($OutputDir) { [IO.Path]::GetFullPath($OutputDir) } else { Join-Path $root 'dist' }
-$deployDir = Join-Path $dist 'Orbsi'
+$deployDir = Join-Path $dist 'T'
 
 # Read workspace version from root Cargo.toml
 $cargoToml = Get-Content (Join-Path $root 'Cargo.toml') -Raw
@@ -28,7 +28,7 @@ if ($cargoToml -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') {
     throw 'Could not parse workspace version from Cargo.toml'
 }
 $version = $Matches[1]
-Write-Host "Packaging Orbsi v$version ..."
+Write-Host "Packaging T v$version ..."
 
 if (-not $Iscc) {
     $Iscc = @(
@@ -53,16 +53,16 @@ if (-not $SkipBuild) {
 $buildRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
 if ($env:CARGO_BUILD_TARGET) { $buildRoot = Join-Path $buildRoot $env:CARGO_BUILD_TARGET }
 $releaseDir = Join-Path $buildRoot 'release'
-$requiredBins = @('orbsi.exe', 'orbsi-helper.exe', 'orbsi-updater.exe')
+$requiredBins = @('T.exe', 'T-helper.exe')
 foreach ($b in $requiredBins) {
     $p = Join-Path $releaseDir $b
     if (-not (Test-Path -LiteralPath $p)) { throw "Missing release binary: $p" }
 }
-$coreExe = Join-Path $root 'core\mihomo.exe'
+$coreExe = Join-Path $root 'core\sing-box.exe'
 $coreManifest = Join-Path $root 'core\core-manifest.json'
-if (-not (Test-Path -LiteralPath $coreExe)) { throw "Missing Mihomo core: $coreExe" }
+if (-not (Test-Path -LiteralPath $coreExe)) { throw "Missing sing-box core: $coreExe" }
 
-# Clean & stage dist\Orbsi
+# Clean & stage dist\T
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
 if (Test-Path -LiteralPath $deployDir) {
     Remove-Item -LiteralPath $deployDir -Recurse -Force
@@ -72,33 +72,33 @@ New-Item -ItemType Directory -Path (Join-Path $deployDir 'core') -Force | Out-Nu
 foreach ($b in $requiredBins) {
     Copy-Item -LiteralPath (Join-Path $releaseDir $b) -Destination (Join-Path $deployDir $b) -Force
 }
-Copy-Item -LiteralPath $coreExe -Destination (Join-Path $deployDir 'core\mihomo.exe') -Force
+Copy-Item -LiteralPath $coreExe -Destination (Join-Path $deployDir 'core\sing-box.exe') -Force
 if (Test-Path -LiteralPath $coreManifest) {
     Copy-Item -LiteralPath $coreManifest -Destination (Join-Path $deployDir 'core\core-manifest.json') -Force
 }
 
 # 1. Build Inno Setup 6 Installer (lzma2/ultra64)
-$setupName = "Orbsi-$version-x64-setup.exe"
+$setupName = "T-$version-x64-setup.exe"
 $setupPath = Join-Path $dist $setupName
 Remove-Item -LiteralPath $setupPath -ErrorAction SilentlyContinue
-& $Iscc /Q "/DAppVersion=$version" "/DSourceDir=$deployDir" "/DOutputDir=$dist" (Join-Path $root 'installer\Orbsi.iss')
+& $Iscc /Q "/DAppVersion=$version" "/DSourceDir=$deployDir" "/DOutputDir=$dist" (Join-Path $root 'installer\T.iss')
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $setupPath)) {
     throw "Inno Setup failed ($LASTEXITCODE)"
 }
 Write-Host ("  [OK] Installer : {0} ({1:N2} MB)" -f $setupName, ((Get-Item $setupPath).Length / 1MB))
 
 # 2. Build Green Portable ZIP (with data\README.txt portable marker, maximum deflate compression)
-$portableName = "Orbsi-$version-x64-portable.zip"
+$portableName = "T-$version-x64-portable.zip"
 $portablePath = Join-Path $dist $portableName
 Remove-Item -LiteralPath $portablePath -ErrorAction SilentlyContinue
 
-$stage = Join-Path ([IO.Path]::GetTempPath()) ("orbsi-portable-stage-" + [guid]::NewGuid().ToString('N'))
+$stage = Join-Path ([IO.Path]::GetTempPath()) ("t-portable-stage-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 try {
-    Copy-Item -LiteralPath $deployDir -Destination (Join-Path $stage 'Orbsi') -Recurse
-    New-Item -ItemType Directory -Path (Join-Path $stage 'Orbsi\data') -Force | Out-Null
+    Copy-Item -LiteralPath $deployDir -Destination (Join-Path $stage 'T') -Recurse
+    New-Item -ItemType Directory -Path (Join-Path $stage 'T\data') -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $root 'installer\portable-data-README.txt') `
-        -Destination (Join-Path $stage 'Orbsi\data\README.txt') -Force
+        -Destination (Join-Path $stage 'T\data\README.txt') -Force
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $level = [IO.Compression.CompressionLevel]::Optimal
@@ -124,20 +124,20 @@ Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Value $sums -Encodi
 
 $manifestObj = [ordered]@{
     tag_name     = "v$version"
-    html_url     = "https://github.com/LingCore/Orbsi/releases/tag/v$version"
+    html_url     = "https://github.com/mingseal0-arch/T/releases/tag/v$version"
     published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-    body         = "Orbsi v$version 正式发布。"
+    body         = "T v$version 正式发布。"
     assets       = @(
         [ordered]@{
             name                 = $setupName
-            browser_download_url = "https://github.com/LingCore/Orbsi/releases/download/v$version/$setupName"
+            browser_download_url = "https://github.com/mingseal0-arch/T/releases/download/v$version/$setupName"
             mirrors              = @()
             size                 = $setupSize
             digest               = "sha256:$setupHash"
         },
         [ordered]@{
             name                 = $portableName
-            browser_download_url = "https://github.com/LingCore/Orbsi/releases/download/v$version/$portableName"
+            browser_download_url = "https://github.com/mingseal0-arch/T/releases/download/v$version/$portableName"
             mirrors              = @()
             size                 = $portSize
             digest               = "sha256:$portHash"
@@ -149,7 +149,7 @@ Set-Content -LiteralPath (Join-Path $dist 'release-manifest.json') -Value $manif
 
 $unpackedBytes = (Get-ChildItem -LiteralPath $deployDir -Recurse -File | Measure-Object Length -Sum).Sum
 Write-Host ""
-Write-Host "=== Orbsi v$version Size Summary ==="
+Write-Host "=== T v$version Size Summary ==="
 foreach ($f in Get-ChildItem -LiteralPath $deployDir -Recurse -File | Sort-Object Length -Descending) {
     $rel = $f.FullName.Substring($deployDir.Length + 1)
     Write-Host ("  {0,-28} {1,8:N2} MB" -f $rel, ($f.Length / 1MB))

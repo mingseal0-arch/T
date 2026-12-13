@@ -245,6 +245,12 @@ impl ProxyEngine {
     /// (`profile-title` or `Content-Disposition` filename).
     pub async fn fetch_subscription_url(&self, raw_url: &str) -> Result<FetchedSubscription, String> {
         let trimmed = raw_url.trim();
+        if trimmed.starts_with("dpapi:") {
+            return Err(
+                "该订阅链接受 Windows DPAPI 绑定保护，无法在当前用户或设备上解密，请删除后重新导入订阅链接"
+                    .to_string(),
+            );
+        }
         if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
             return Err("订阅链接必须以 http:// 或 https:// 开头".to_string());
         }
@@ -630,18 +636,6 @@ impl ProxyEngine {
         };
 
         if let Some(sess) = &session {
-            // Ask Mihomo to cleanly tear down TUN adapter first
-            let url = format!("http://{}/configs", sess.controller_addr);
-            let _ = self
-                .http
-                .patch(&url)
-                .bearer_auth(&sess.controller_secret)
-                .json(&serde_json::json!({ "tun": { "enable": false } }))
-                .timeout(Duration::from_millis(1200))
-                .send()
-                .await;
-            tokio::time::sleep(Duration::from_millis(180)).await;
-
             if sess.using_helper {
                 if let Some(hport) = sess.helper_port {
                     let _ = self.helper_stop(hport).await;
@@ -975,6 +969,8 @@ impl ProxyEngine {
             tun_enable: false,
             selected_node: None,
             global_rules_yaml: None,
+            direct_dns: settings.direct_dns.clone(),
+            proxy_dns: settings.proxy_dns.clone(),
             ..Default::default()
         };
         let built = crate::singbox::build_singbox_runtime_config(raw_profile_yaml, &probe_opts)?;
@@ -1775,11 +1771,70 @@ fn pick_ephemeral_port() -> Result<u16, String> {
 }
 
 fn generate_secret() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("orbsi-{:x}-{:x}", std::process::id(), nanos)
+    let mut bytes = [0u8; 24];
+    let filled = fill_os_random(&mut bytes);
+    if !filled {
+        use sha2::{Digest, Sha256};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut h = Sha256::new();
+        h.update(std::process::id().to_le_bytes());
+        h.update(nanos.to_le_bytes());
+        h.update(((&bytes as *const _ as usize)).to_le_bytes());
+        let digest = h.finalize();
+        bytes.copy_from_slice(&digest[..24]);
+    }
+    let mut out = String::with_capacity(2 + bytes.len() * 2);
+    out.push_str("t-");
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[cfg(windows)]
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE};
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(lp_lib_file_name: *const u16, h_file: HANDLE, dw_flags: u32) -> HMODULE;
+    }
+    type BCryptGenRandomFn =
+        unsafe extern "system" fn(*mut std::ffi::c_void, *mut u8, u32, u32) -> i32;
+    let dll: Vec<u16> = "bcrypt.dll\0".encode_utf16().collect();
+    unsafe {
+        let module = LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if module.is_null() {
+            return false;
+        }
+        let ok = if let Some(raw) = GetProcAddress(module, c"BCryptGenRandom".as_ptr() as *const u8) {
+            let f: BCryptGenRandomFn = std::mem::transmute(raw);
+            f(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            ) == 0
+        } else {
+            false
+        };
+        FreeLibrary(module);
+        ok
+    }
+}
+
+#[cfg(not(windows))]
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(buf))
+        .is_ok()
 }
 
 fn cleanup_empty_geodb_files(home_dir: &Path) {
@@ -1818,9 +1873,27 @@ fn summarize_mihomo_log_text(raw: &str) -> String {
         let lower = cleaned.to_ascii_lowercase();
         // A controller error may quote a complete subscription URL or an entire node.
         // Suppress the whole line rather than attempting to redact arbitrary URL paths.
-        let formatted = if ["://", "password", "uuid", "token", "secret", "authorization", "short-id",
-            "private-key", "public-key", "bearer ", "subscription-userinfo", "api-key"]
-            .iter().any(|key| lower.contains(key)) {
+        let formatted = if [
+            "://",
+            "password",
+            "uuid",
+            "token",
+            "secret",
+            "authorization",
+            "short-id",
+            "short_id",
+            "private-key",
+            "private_key",
+            "public-key",
+            "public_key",
+            "bearer ",
+            "subscription-userinfo",
+            "api-key",
+            "api_key",
+        ]
+        .iter()
+        .any(|key| lower.contains(key))
+        {
             "内核配置或连接异常（敏感信息已隐藏）".to_string()
         } else {
             format_compact_log_line(cleaned)

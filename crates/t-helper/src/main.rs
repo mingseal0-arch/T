@@ -145,12 +145,22 @@ mod win_service {
         }
 
         fn stop_core_if_generation(&self, gen_id: u64) {
-            let mut guard = self.managed.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.as_ref().is_some_and(|mc| mc.generation == gen_id) {
-                if let Some(mut mc) = guard.take() {
+            let mut stopped = false;
+            {
+                let mut guard = self.managed.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|mc| mc.generation == gen_id)
+                    && let Some(mut mc) = guard.take()
+                {
                     let _ = mc.child.kill();
                     let _ = mc.child.wait();
+                    stopped = true;
                 }
+            }
+            // If T.exe crashed or exited while WFP Kill Switch was engaged, release WFP filters
+            // so the user is never left permanently disconnected from the internet.
+            if stopped {
+                let mut ks = self.wfp_ks.lock().unwrap_or_else(|e| e.into_inner());
+                ks.take();
             }
         }
 
@@ -203,15 +213,21 @@ mod win_service {
                 return Err(format!("运行配置文件不存在: {}", cfg_canon.display()));
             }
 
-            validate_singbox_config_safety(&cfg_canon, &allowed_canon)?;
+            let validated_json = validate_singbox_config_safety(&cfg_canon)?;
 
             self.stop_core_locked();
 
+            // Stage the validated JSON into a SYSTEM-owned file inside the helper install directory
+            // to eliminate TOCTOU races between validation and sing-box.exe reading the config.
+            let staged_cfg = install_root_dir().join("runtime-config.json");
+            fs::write(&staged_cfg, validated_json.as_bytes())
+                .map_err(|e| format!("写入提权运行配置失败: {e}"))?;
+
             let log_path = home_canon.join("sing-box.log");
-            if let Ok(meta) = fs::symlink_metadata(&log_path) {
-                if meta.file_type().is_symlink() {
-                    return Err("拒绝写入符号链接日志文件".to_string());
-                }
+            if let Ok(meta) = fs::symlink_metadata(&log_path)
+                && meta.file_type().is_symlink()
+            {
+                return Err("拒绝写入符号链接日志文件".to_string());
             }
             let log_file = OpenOptions::new()
                 .create(true)
@@ -219,17 +235,17 @@ mod win_service {
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(&log_path)
                 .map_err(|e| format!("无法打开日志文件: {e}"))?;
-            if let Ok(log_canon) = fs::canonicalize(&log_path) {
-                if !log_canon.starts_with(&home_canon) {
-                    return Err("日志文件路径越界".to_string());
-                }
+            let log_canon = fs::canonicalize(&log_path)
+                .map_err(|_| "无法验证日志文件路径安全性".to_string())?;
+            if !log_canon.starts_with(&home_canon) {
+                return Err("日志文件路径越界".to_string());
             }
             let log_err = log_file
                 .try_clone()
                 .map_err(|e| format!("复制日志句柄失败: {e}"))?;
 
             let mut cmd = Command::new(&launch_exe);
-            cmd.arg("run").arg("-c").arg(&cfg_canon).arg("-D").arg(&home_canon);
+            cmd.arg("run").arg("-c").arg(&staged_cfg).arg("-D").arg(&home_canon);
             let child = cmd
                 .env("GOMEMLIMIT", "96MiB")
                 .env("GOGC", "40")
@@ -849,17 +865,23 @@ mod win_service {
                         )
                     })
                     .unwrap_or_default();
+                let _ = DeleteService(svc);
                 CloseServiceHandle(svc);
                 CloseServiceHandle(scm);
                 return Err(format!("配置 TTunHelper 服务权限 (sdset) 失败: {detail}"));
             }
             let started = StartServiceW(svc, 0, std::ptr::null());
             let start_err = if started == 0 { GetLastError() } else { 0 };
+            if started == 0 {
+                let _ = DeleteService(svc);
+            }
             CloseServiceHandle(svc);
             CloseServiceHandle(scm);
             if started == 0 {
                 return Err(format!("启动 TTunHelper 系统服务失败（错误码 {start_err}）"));
             }
+            // Best-effort cleanup of legacy OrbsiTunHelper service on upgrade.
+            let _ = stop_and_delete_service_by_name("OrbsiTunHelper");
         }
         Ok(())
     }
@@ -896,6 +918,7 @@ mod win_service {
 
     fn uninstall_service() -> Result<(), String> {
         let _ = stop_and_delete_service();
+        let _ = stop_and_delete_service_by_name("OrbsiTunHelper");
         clear_runtime_port_reg();
         thread::sleep(Duration::from_millis(350));
         let dir = install_root_dir();
@@ -906,7 +929,11 @@ mod win_service {
     }
 
     fn stop_and_delete_service() -> Result<(), String> {
-        let svc_name = to_wide(HELPER_SERVICE_NAME);
+        stop_and_delete_service_by_name(HELPER_SERVICE_NAME)
+    }
+
+    fn stop_and_delete_service_by_name(name: &str) -> Result<(), String> {
+        let svc_name = to_wide(name);
         unsafe {
             let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS);
             if scm.is_null() {
@@ -1025,6 +1052,7 @@ mod win_service {
     }
 
     fn find_loopback_peer_pid(client_port: u16, listen_port: u16) -> Option<u32> {
+        const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
         let loopback_net = u32::from_ne_bytes([127, 0, 0, 1]);
         let client_port_net = u32::from(client_port.to_be());
         let listen_port_net = u32::from(listen_port.to_be());
@@ -1042,30 +1070,40 @@ mod win_service {
                 return None;
             }
             // 8-byte aligned buffer for MIB_TCPTABLE_OWNER_PID (avoids misaligned reference UB).
-            let mut buf = vec![0u64; (size as usize + 4096).div_ceil(8)];
+            let mut buf: Vec<u64> = Vec::new();
+            let mut ok = false;
+            for _ in 0..3 {
+                buf.resize((size as usize + 4096).div_ceil(8), 0);
+                let buf_bytes = buf.len() * 8;
+                size = buf_bytes as u32;
+                let rc = GetExtendedTcpTable(
+                    buf.as_mut_ptr() as *mut _,
+                    &mut size,
+                    0,
+                    AF_INET as u32,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                );
+                if rc == 0 {
+                    ok = true;
+                    break;
+                }
+                if rc != ERROR_INSUFFICIENT_BUFFER {
+                    return None;
+                }
+            }
             let buf_bytes = buf.len() * 8;
-            size = buf_bytes as u32;
-            let rc = GetExtendedTcpTable(
-                buf.as_mut_ptr() as *mut _,
-                &mut size,
-                0,
-                AF_INET as u32,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            );
-            if rc != 0 || buf_bytes < std::mem::size_of::<u32>() {
+            if !ok || buf_bytes < std::mem::size_of::<u32>() {
                 return None;
             }
             let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
             let count = table.dwNumEntries as usize;
             let max_rows = (buf_bytes - std::mem::size_of::<u32>()) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
             let safe_count = count.min(max_rows);
-            let rows = std::slice::from_raw_parts(
-                table.table.as_ptr() as *const MIB_TCPROW_OWNER_PID,
-                safe_count,
-            );
+            let rows = std::slice::from_raw_parts(table.table.as_ptr(), safe_count);
             for row in rows {
-                if row.dwState == MIB_TCP_STATE_ESTAB
+                // Allow ESTAB (5) as well as half-closed FIN_WAIT1 (6), FIN_WAIT2 (7), CLOSE_WAIT (8).
+                if matches!(row.dwState, MIB_TCP_STATE_ESTAB | 6 | 7 | 8)
                     && row.dwLocalAddr == loopback_net
                     && row.dwRemoteAddr == loopback_net
                     && (row.dwLocalPort & 0xFFFF) == client_port_net
@@ -1163,8 +1201,9 @@ mod win_service {
     }
 
     /// Rejects sing-box JSON configs that attempt arbitrary filesystem access as SYSTEM
-    /// (e.g. `log.output`, `external_ui`, `external_ui_download_url`, `tls.*_path`, or paths outside `allowed_root`).
-    fn validate_singbox_config_safety(cfg_path: &Path, allowed_root: &Path) -> Result<(), String> {
+    /// (e.g. `log.output`, `external_ui`, `external_ui_download_url`, `tls.*_path`, `data_directory`,
+    /// local rule_set/geo paths, or non-loopback `external_controller`), and returns the validated JSON.
+    fn validate_singbox_config_safety(cfg_path: &Path) -> Result<String, String> {
         let raw = fs::read_to_string(cfg_path)
             .map_err(|e| format!("读取 sing-box 配置失败: {e}"))?;
         let val: serde_json::Value = serde_json::from_str(&raw)
@@ -1178,19 +1217,35 @@ mod win_service {
         {
             return Err("安全策略拒绝在提权配置中指定 external_ui".to_string());
         }
+        if let Some(ctrl) = val
+            .pointer("/experimental/clash_api/external_controller")
+            .and_then(|v| v.as_str())
+        {
+            let trimmed = ctrl.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("127.0.0.1:") {
+                return Err("安全策略仅允许 external_controller 绑定 127.0.0.1".to_string());
+            }
+        }
         if let Some(cache_p) = val
             .pointer("/experimental/cache_file/path")
             .and_then(|v| v.as_str())
         {
-            let p = Path::new(cache_p);
-            if p.is_absolute() {
-                let norm = normalize_path_buf(p);
-                let allowed_norm = normalize_path_buf(allowed_root);
-                if !norm.starts_with(&allowed_norm) {
-                    return Err("安全策略拒绝越界的 cache_file.path".to_string());
+            let mut comps = Path::new(cache_p).components();
+            let single_normal = matches!(comps.next(), Some(std::path::Component::Normal(_)))
+                && comps.next().is_none()
+                && !cache_p.contains(['\\', '/', ':']);
+            if !single_normal {
+                return Err("安全策略仅允许 cache_file.path 使用当前目录下的简单文件名".to_string());
+            }
+        }
+        if val.pointer("/route/geoip/path").is_some() || val.pointer("/route/geosite/path").is_some() {
+            return Err("安全策略拒绝在提权配置中指定自定义 geoip/geosite 路径".to_string());
+        }
+        if let Some(rule_sets) = val.pointer("/route/rule_set").and_then(|v| v.as_array()) {
+            for rs in rule_sets {
+                if rs.get("path").is_some() {
+                    return Err("安全策略拒绝在提权配置中使用本地 rule_set path".to_string());
                 }
-            } else if cache_p.contains("..") {
-                return Err("安全策略拒绝包含路径遍历的 cache_file.path".to_string());
             }
         }
         fn check_no_arbitrary_file_keys(v: &serde_json::Value) -> Result<(), String> {
@@ -1201,8 +1256,11 @@ mod win_service {
                             k.as_str(),
                             "certificate_path"
                                 | "key_path"
+                                | "certificate_private_key_path"
+                                | "private_key_path"
                                 | "client_certificate_path"
                                 | "client_key_path"
+                                | "data_directory"
                                 | "external_ui"
                                 | "external_ui_download_url"
                         ) {
@@ -1221,7 +1279,7 @@ mod win_service {
             Ok(())
         }
         check_no_arbitrary_file_keys(&val)?;
-        Ok(())
+        Ok(raw)
     }
 
     fn install_root_dir() -> PathBuf {
@@ -1240,10 +1298,6 @@ mod win_service {
             .to_lowercase()
             .trim_start_matches(r"\\?\")
             .to_string()
-    }
-
-    fn normalize_path_buf(p: &Path) -> PathBuf {
-        PathBuf::from(normalize_path(p))
     }
 
     fn flag_value(args: &[String], flag: &str) -> Option<String> {

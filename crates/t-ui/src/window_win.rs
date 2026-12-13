@@ -669,7 +669,7 @@ pub fn read_clipboard_text() -> Result<String, String> {
     use windows::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     };
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
     const CF_UNICODETEXT: u32 = 13;
     unsafe {
@@ -681,12 +681,13 @@ pub fn read_clipboard_text() -> Result<String, String> {
             let handle = GetClipboardData(CF_UNICODETEXT)
                 .map_err(|_| "读取剪贴板数据失败".to_string())?;
             let hglobal = HGLOBAL(handle.0);
+            let max_units = GlobalSize(hglobal) / 2;
             let ptr = GlobalLock(hglobal) as *const u16;
             if ptr.is_null() {
                 return Err("剪贴板文本锁定失败".to_string());
             }
             let mut len = 0usize;
-            while *ptr.add(len) != 0 {
+            while len < max_units && *ptr.add(len) != 0 {
                 len += 1;
             }
             let slice = std::slice::from_raw_parts(ptr, len);

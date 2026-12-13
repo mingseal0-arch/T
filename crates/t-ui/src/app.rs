@@ -410,6 +410,9 @@ pub struct TApp {
     pub(super) core_update_busy: bool,
     pub(super) core_update_info: Option<CoreUpdateInfo>,
     pub(super) banner_msg: Option<(bool, String)>,
+    pending_env_summary: Option<(bool, String)>,
+    net_fp_pending: bool,
+    net_fp_tick: u32,
     pub(super) url_draft: String,
     pub(super) direct_rule_draft: String,
     pub(super) rule_test_draft: String,
@@ -513,6 +516,9 @@ impl TApp {
             core_update_busy: false,
             core_update_info: None,
             banner_msg: startup_banner,
+            pending_env_summary: None,
+            net_fp_pending: false,
+            net_fp_tick: 0,
             url_draft: String::new(),
             direct_rule_draft: String::new(),
             rule_test_draft: String::new(),
@@ -920,18 +926,18 @@ impl TApp {
                 }
             }
             Message::ToggleConnect => {
-                if self.kill_switch_engaged {
-                    self.kill_switch_engaged = false;
-                    let engine = self.engine.clone();
-                    self.perform(
-                        async move {
-                            let _ = engine.set_helper_killswitch(false).await;
-                        },
-                        |_| Message::Noop,
-                    );
-                }
                 // Clicking Earth while connecting cancels cleanly instead of stranding the user!
                 if self.is_connecting() || self.is_connected() {
+                    if self.kill_switch_engaged {
+                        self.kill_switch_engaged = false;
+                        let engine = self.engine.clone();
+                        self.perform(
+                            async move {
+                                let _ = engine.set_helper_killswitch(false).await;
+                            },
+                            |_| Message::Noop,
+                        );
+                    }
                     return self.start_disconnect();
                 }
                 if self.loading_initial { return; }
@@ -1475,6 +1481,7 @@ impl TApp {
                             );
                         }
                         self.importing_busy = false;
+                        self.kick_next_queued_refresh();
                     }
                     Err(e) => {
                         self.import_error(format!("订阅更新失败: {e}"));
@@ -1868,9 +1875,12 @@ impl TApp {
             }
             Message::EnvCheckDone(rep) => {
                 if rep.warnings.is_empty() {
+                    self.pending_env_summary = Some((false, "本地环境体检通过".to_string()));
                     self.banner_msg = Some((false, "本地环境体检通过，正在探测实时连通性与出口 IP…".to_string()));
                 } else {
-                    self.banner_msg = Some((true, format!("环境体检发现 {} 项提示：{}（正在探测实时连通性…）", rep.warnings.len(), rep.warnings.join("；"))));
+                    let summary = format!("环境体检发现 {} 项提示：{}", rep.warnings.len(), rep.warnings.join("；"));
+                    self.pending_env_summary = Some((true, summary.clone()));
+                    self.banner_msg = Some((true, format!("{summary}（正在探测实时连通性…）")));
                 }
                 self.perform(
                     async move {
@@ -1883,8 +1893,8 @@ impl TApp {
             Message::LiveProbeDone(live) => {
                 let is_err = live.tls_error.is_some();
                 let line = live.format_line();
-                if let Some((prev_err, prev_msg)) = &self.banner_msg {
-                    let combined_err = *prev_err || is_err;
+                if let Some((prev_err, prev_msg)) = self.pending_env_summary.take() {
+                    let combined_err = prev_err || is_err;
                     self.banner_msg = Some((combined_err, format!("{prev_msg} | {line}")));
                 } else {
                     self.banner_msg = Some((is_err, line));
@@ -1963,6 +1973,7 @@ impl TApp {
                 self.system_proxy_warning = warn;
             }
             Message::NetworkFingerprintChecked(net_fp) => {
+                self.net_fp_pending = false;
                 if net_fp != 0 && self.last_net_fingerprint != 0 && net_fp != self.last_net_fingerprint {
                     self.last_net_fingerprint = net_fp;
                     self.perform(
@@ -2076,6 +2087,9 @@ impl TApp {
                 self.save_settings_quiet();
             }
             Message::RefreshAllUrlProfiles => {
+                if self.importing_busy {
+                    return;
+                }
                 let url_profiles: Vec<(String, String)> = self
                     .profiles
                     .iter()
@@ -2480,16 +2494,20 @@ impl TApp {
                 }
                 let lost = missed_health_check(&mut self.traffic_miss_count, alive || maybe_sample.is_some());
                 if let Some(sample) = maybe_sample {
-                    self.perform(
-                        async move {
-                            tokio::task::spawn_blocking(
-                                t_core::win_net::current_network_fingerprint,
-                            )
-                            .await
-                            .unwrap_or(0)
-                        },
-                        Message::NetworkFingerprintChecked,
-                    );
+                    self.net_fp_tick = self.net_fp_tick.wrapping_add(1);
+                    if !self.net_fp_pending && self.net_fp_tick % 5 == 0 {
+                        self.net_fp_pending = true;
+                        self.perform(
+                            async move {
+                                tokio::task::spawn_blocking(
+                                    t_core::win_net::current_network_fingerprint,
+                                )
+                                .await
+                                .unwrap_or(0)
+                            },
+                            Message::NetworkFingerprintChecked,
+                        );
+                    }
                     self.speed_down_bps = sample.down_bytes_per_sec;
                     self.speed_up_bps = sample.up_bytes_per_sec;
                     self.total_down_bytes = self
@@ -2514,6 +2532,11 @@ impl TApp {
                     );
                     self.speed_down_bps = 0;
                     self.speed_up_bps = 0;
+                    self.connections.clear();
+                    self.dns_logs.clear();
+                    for item in &mut self.connection_history {
+                        item.active = false;
+                    }
                     for v in self.speed_history.iter_mut() {
                         *v = 0;
                     }
@@ -2576,17 +2599,23 @@ impl TApp {
         let gen_id = self.connect_gen;
         self.system_proxy_warning = detect_system_proxy_warning();
         self.conn = ConnState::Connecting;
-        self.banner_msg = None;
+        if self.banner_msg.as_ref().is_some_and(|(is_err, _)| *is_err) {
+            self.banner_msg = None;
+        }
         self.speed_down_bps = 0;
         self.speed_up_bps = 0;
         self.total_down_bytes = 0;
         self.total_up_bytes = 0;
 
+        let disengage_ks = std::mem::take(&mut self.kill_switch_engaged);
         let engine = self.engine.clone();
         let settings = self.settings.clone();
         let operation = engine.reserve_tun_operation();
         self.perform(
             async move {
+                if disengage_ks {
+                    let _ = engine.set_helper_killswitch(false).await;
+                }
                 engine
                     .start_reserved_tun(operation, &raw_yaml, &settings, allow_uac)
                     .await
@@ -2607,6 +2636,11 @@ impl TApp {
         }
         self.speed_down_bps = 0;
         self.speed_up_bps = 0;
+        self.connections.clear();
+        self.dns_logs.clear();
+        for item in &mut self.connection_history {
+            item.active = false;
+        }
         for v in self.speed_history.iter_mut() {
             *v = 0;
         }
@@ -2837,7 +2871,10 @@ impl TApp {
 
     fn publish_import(&mut self, epoch: u64, import: PreparedImport) {
         let id = import.meta.id.clone();
-        if import.refresh && !self.profiles.iter().any(|p| p.id == id) { return; }
+        if import.refresh && !self.profiles.iter().any(|p| p.id == id) {
+            self.kick_next_queued_refresh();
+            return;
+        }
         if let Err(e) = import.staged.publish() { return self.import_error(e); }
         self.subscription_retry.remove(&id);
         let mut next_meta = import.meta;
@@ -2856,7 +2893,11 @@ impl TApp {
         let current = self.profile_epoch.load(Ordering::Relaxed) == epoch;
         let activating_same = self.pending_profile.as_ref() == Some(&id);
         if !current && !activating_same &&
-            !(self.pending_profile.is_none() && self.settings.active_profile_id.as_ref() == Some(&id)) { return; }
+            !(self.pending_profile.is_none() && self.settings.active_profile_id.as_ref() == Some(&id))
+        {
+            self.kick_next_queued_refresh();
+            return;
+        }
         if activating_same { self.next_selection(); }
         let is_plaintext_http = self.profiles.iter().any(|p| {
             p.id == id

@@ -101,19 +101,30 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $pkgDir = Join-Path $env:RUNNER_TEMP "T-Windows-x64"
+          $portableDir = Join-Path $env:RUNNER_TEMP "T-Windows-x64-portable"
           if (Test-Path $pkgDir) { Remove-Item -Recurse -Force $pkgDir }
+          if (Test-Path $portableDir) { Remove-Item -Recurse -Force $portableDir }
           New-Item -ItemType Directory -Path (Join-Path $pkgDir "core") -Force | Out-Null
           Copy-Item -LiteralPath "target/release/T.exe" -Destination $pkgDir -Force
           Copy-Item -LiteralPath "target/release/T-helper.exe" -Destination $pkgDir -Force
           Copy-Item -LiteralPath "core/sing-box.exe" -Destination (Join-Path $pkgDir "core/sing-box.exe") -Force
           Copy-Item -LiteralPath "core/core-manifest.json" -Destination (Join-Path $pkgDir "core/core-manifest.json") -Force
+          # Portable ZIP gets a `data/` directory with README.txt so portable mode activates automatically.
+          Copy-Item -LiteralPath $pkgDir -Destination $portableDir -Recurse
+          New-Item -ItemType Directory -Path (Join-Path $portableDir "data") -Force | Out-Null
+          Copy-Item -LiteralPath "installer/portable-data-README.txt" -Destination (Join-Path $portableDir "data/README.txt") -Force
           if (Test-Path "T-Windows-x64.zip") { Remove-Item -Force "T-Windows-x64.zip" }
-          Compress-Archive -Path "$pkgDir\*" -DestinationPath "T-Windows-x64.zip" -Force
+          Compress-Archive -Path "$portableDir\*" -DestinationPath "T-Windows-x64.zip" -Force
 
       - name: Build Inno Setup installer
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $cargoToml = Get-Content -LiteralPath "Cargo.toml" -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') {
+            throw "Could not parse workspace version from Cargo.toml"
+          }
+          $appVersion = $Matches[1]
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
             $cmd = Get-Command iscc -ErrorAction SilentlyContinue
@@ -121,7 +132,8 @@ jobs:
           }
           if (Test-Path $iscc) {
             $pkgDir = Join-Path $env:RUNNER_TEMP "T-Windows-x64"
-            & $iscc "/DAppVersion=0.3.0" "/DSourceDir=$pkgDir" "/DOutputDir=." "installer/T.iss"
+            & $iscc "/DAppVersion=$appVersion" "/DSourceDir=$pkgDir" "/DOutputDir=." "installer/T.iss"
+            if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
           } else {
             Write-Host "Inno Setup not found, skipping installer build"
           }
@@ -158,13 +170,18 @@ jobs:
             T-*-x64-setup.exe
 
       - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = "v0.3.0"
-          $notes = "T v0.3.0 Windows x64（纯 sing-box 内核 + gVisor TUN + Fake-IP + .srs 分流 + 原生 WFP 动态断流保护 + Named Pipe 提权 + DPAPI 加密 + 通用环境体检）"
+          $cargoToml = Get-Content -LiteralPath "Cargo.toml" -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') {
+            throw "Could not parse workspace version from Cargo.toml"
+          }
+          $tag = "v$($Matches[1])"
+          $notes = "T $tag Windows x64（纯 sing-box 内核 + gVisor TUN + Fake-IP + .srs 分流 + 原生 WFP 动态断流保护 + Named Pipe 提权 + DPAPI 加密 + 通用环境体检）"
           $files = @("T-Windows-x64.zip")
           $setup = Get-ChildItem -Filter "T-*-x64-setup.exe" | Select-Object -First 1
           if ($setup) { $files += $setup.Name }

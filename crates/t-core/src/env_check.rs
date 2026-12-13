@@ -97,7 +97,10 @@ pub fn run_environment_conflict_check() -> EnvironmentCheckReport {
 
     // 3. Probe local UDP port 53 for conflicting local DNS services (e.g. SmartDNS, ICS, AdGuard Home)
     if let Err(err) = std::net::UdpSocket::bind("127.0.0.1:53") {
-        if err.kind() == std::io::ErrorKind::AddrInUse {
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+        ) {
             report.warnings.push(
                 "检测到本地 127.0.0.1:53 端口已被其他服务占用，可能干扰隧道 DNS 劫持".to_string(),
             );
@@ -276,7 +279,13 @@ fn windows_checks(report: &mut EnvironmentCheckReport) {
                     report
                         .virtual_adapters
                         .push(format!("{alias} ({desc}, MTU={})", row.Mtu));
-                    if !alias.eq_ignore_ascii_case("T") && !alias.eq_ignore_ascii_case("Orbsi") {
+                    let is_own_tun = alias.eq_ignore_ascii_case("T")
+                        || alias.eq_ignore_ascii_case("Orbsi")
+                        || alias
+                            .strip_prefix("T ")
+                            .or_else(|| alias.strip_prefix("t "))
+                            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()));
+                    if !is_own_tun {
                         other_tuns += 1;
                     }
                 } else if {
@@ -333,7 +342,8 @@ fn windows_checks(report: &mut EnvironmentCheckReport) {
             let desc_val = to_wide("Description");
             let comp_val = to_wide("ComponentId");
             loop {
-                let mut name_buf = [0u16; 128];
+                const ERROR_MORE_DATA: u32 = 234;
+                let mut name_buf = [0u16; 256];
                 let mut name_len = name_buf.len() as u32;
                 let rc = RegEnumKeyExW(
                     root_key,
@@ -345,6 +355,10 @@ fn windows_checks(report: &mut EnvironmentCheckReport) {
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                 );
+                if rc == ERROR_MORE_DATA {
+                    idx += 1;
+                    continue;
+                }
                 if rc != 0 {
                     break;
                 }

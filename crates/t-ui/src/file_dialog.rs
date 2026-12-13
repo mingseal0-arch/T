@@ -9,10 +9,10 @@ pub fn pick_local_yaml_file() -> Option<PathBuf> {
         OPENFILENAMEW,
     };
 
-    let filter: Vec<u16> = "Clash / sing-box 配置文件 (*.yaml;*.yml)\0*.yaml;*.yml\0所有文件 (*.*)\0*.*\0\0"
+    let filter: Vec<u16> = "Clash / sing-box 配置文件 (*.yaml;*.yml;*.json)\0*.yaml;*.yml;*.json\0所有文件 (*.*)\0*.*\0\0"
         .encode_utf16()
         .collect();
-    let title: Vec<u16> = "选择本地 YAML 配置文件\0".encode_utf16().collect();
+    let title: Vec<u16> = "选择本地 YAML / JSON 配置文件\0".encode_utf16().collect();
     let mut file_buf = vec![0u16; 4096];
 
     let mut ofn = OPENFILENAMEW {

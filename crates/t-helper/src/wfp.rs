@@ -245,13 +245,16 @@ impl WfpKillSwitch {
                 return fail(format!("注册 WFP 子层失败 (0x{src:08x})"), true);
             }
 
-            // 1. Permit loopback (127.0.0.0/8), link-local (169.254.0.0/16), and RFC1918 LAN at explicit high weight
+            // 1. Permit loopback (127.0.0.0/8), link-local (169.254.0.0/16), CGNAT (100.64.0.0/10),
+            //    RFC1918 LAN, and DHCP broadcast (255.255.255.255/32) at explicit high weight
             let permit_v4_ranges: &[(u32, u32)] = &[
                 (0x7F00_0000, 0xFF00_0000), // 127.0.0.0/8
                 (0xA9FE_0000, 0xFFFF_0000), // 169.254.0.0/16
+                (0x6440_0000, 0xFFC0_0000), // 100.64.0.0/10
                 (0x0A00_0000, 0xFF00_0000), // 10.0.0.0/8
                 (0xAC10_0000, 0xFFF0_0000), // 172.16.0.0/12
                 (0xC0A8_0000, 0xFFFF_0000), // 192.168.0.0/16
+                (0xFFFF_FFFF, 0xFFFF_FFFF), // 255.255.255.255/32 (DHCPv4)
             ];
             for &(addr, mask) in permit_v4_ranges {
                 let mut v4 = FwpV4AddrAndMask { addr, mask };
@@ -279,10 +282,12 @@ impl WfpKillSwitch {
                 }
             }
 
-            // 2. Permit IPv6 loopback (::1/128) and link-local (fe80::/10)
+            // 2. Permit IPv6 loopback (::1/128), link-local (fe80::/10), ULA (fc00::/7), and DHCPv6 (ff02::1:2/128)
             let permit_v6_ranges: &[([u8; 16], u8)] = &[
                 ([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 128), // ::1/128
                 ([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 10), // fe80::/10
+                ([0xfc, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 7), // fc00::/7
+                ([0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2], 128), // ff02::1:2/128 (DHCPv6)
             ];
             for &(addr, prefix_length) in permit_v6_ranges {
                 let mut v6 = FwpV6AddrAndMask { addr, prefix_length };
@@ -310,43 +315,52 @@ impl WfpKillSwitch {
                 }
             }
 
-            // 3. Permit sing-box.exe itself so the core can re-establish tunnel connections
-            if let Some(path) = allowed_app_path {
-                let path_str = path.to_string_lossy();
-                let clean = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str);
-                let app_w: Vec<u16> = clean.encode_utf16().chain(std::iter::once(0)).collect();
-                let mut app_id: *mut FwpByteBlob = std::ptr::null_mut();
-                if get_app_id_fn(app_w.as_ptr(), &mut app_id) == 0 && !app_id.is_null() {
-                    let cond = FwpmFilterCondition0 {
-                        field_key: FWPM_CONDITION_ALE_APP_ID,
-                        match_type: FWP_MATCH_EQUAL,
-                        condition_value: FwpValue0 {
-                            r#type: FWP_BYTE_BLOB_TYPE,
-                            value: app_id as usize as u64,
-                        },
-                    };
-                    for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6] {
-                        let mut f: FwpmFilter0 = std::mem::zeroed();
-                        f.display_data.name = name_w.as_mut_ptr();
-                        f.layer_key = layer;
-                        f.sub_layer_key = T_WFP_SUBLAYER_KEY;
-                        f.weight.r#type = FWP_UINT8;
-                        f.weight.value = 15;
-                        f.num_filter_conditions = 1;
-                        f.filter_condition = &cond;
-                        f.action.r#type = FWP_ACTION_PERMIT;
-                        let mut id: u64 = 0;
-                        let prc = filter_add_fn(engine, &f, std::ptr::null(), &mut id);
-                        if prc != 0 {
-                            let mut p = app_id as *mut c_void;
-                            free_mem_fn(&mut p);
-                            return fail(format!("添加 WFP 核心程序放行规则失败 (0x{prc:08x})"), true);
-                        }
-                    }
+            // 3. Permit sing-box.exe itself so the core can re-establish tunnel connections (mandatory)
+            let path = match allowed_app_path {
+                Some(p) => p,
+                None => {
+                    return fail("缺少 sing-box.exe 路径，拒绝启用会阻断内核重连的 WFP 断流保护".into(), true);
+                }
+            };
+            let path_str = path.to_string_lossy();
+            let clean = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str);
+            let app_w: Vec<u16> = clean.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut app_id: *mut FwpByteBlob = std::ptr::null_mut();
+            let app_rc = get_app_id_fn(app_w.as_ptr(), &mut app_id);
+            if app_rc != 0 || app_id.is_null() {
+                return fail(
+                    format!("解析 sing-box.exe WFP AppID 失败 (0x{app_rc:08x})，已中止启用断流保护"),
+                    true,
+                );
+            }
+            let cond = FwpmFilterCondition0 {
+                field_key: FWPM_CONDITION_ALE_APP_ID,
+                match_type: FWP_MATCH_EQUAL,
+                condition_value: FwpValue0 {
+                    r#type: FWP_BYTE_BLOB_TYPE,
+                    value: app_id as usize as u64,
+                },
+            };
+            for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6] {
+                let mut f: FwpmFilter0 = std::mem::zeroed();
+                f.display_data.name = name_w.as_mut_ptr();
+                f.layer_key = layer;
+                f.sub_layer_key = T_WFP_SUBLAYER_KEY;
+                f.weight.r#type = FWP_UINT8;
+                f.weight.value = 15;
+                f.num_filter_conditions = 1;
+                f.filter_condition = &cond;
+                f.action.r#type = FWP_ACTION_PERMIT;
+                let mut id: u64 = 0;
+                let prc = filter_add_fn(engine, &f, std::ptr::null(), &mut id);
+                if prc != 0 {
                     let mut p = app_id as *mut c_void;
                     free_mem_fn(&mut p);
+                    return fail(format!("添加 WFP 核心程序放行规则失败 (0x{prc:08x})"), true);
                 }
             }
+            let mut p = app_id as *mut c_void;
+            free_mem_fn(&mut p);
 
             // 4. Block all other IPv4 & IPv6 outbound connections at lower weight
             for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6] {

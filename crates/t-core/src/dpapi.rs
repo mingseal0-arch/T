@@ -114,9 +114,12 @@ fn dpapi_protect(plain: &[u8]) -> Option<Vec<u8>> {
                 &mut out_blob,
             );
             if ok != 0 && !out_blob.pb_data.is_null() {
-                let slice =
-                    std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
+                let len = out_blob.cb_data as usize;
+                let slice = std::slice::from_raw_parts(out_blob.pb_data, len);
                 let vec = slice.to_vec();
+                for i in 0..len {
+                    std::ptr::write_volatile(out_blob.pb_data.add(i), 0);
+                }
                 LocalFree(out_blob.pb_data as *mut _);
                 Some(vec)
             } else {
@@ -170,9 +173,12 @@ fn dpapi_unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
                 &mut out_blob,
             );
             if ok != 0 && !out_blob.pb_data.is_null() {
-                let slice =
-                    std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
+                let len = out_blob.cb_data as usize;
+                let slice = std::slice::from_raw_parts(out_blob.pb_data, len);
                 let vec = slice.to_vec();
+                for i in 0..len {
+                    std::ptr::write_volatile(out_blob.pb_data.add(i), 0);
+                }
                 LocalFree(out_blob.pb_data as *mut _);
                 Some(vec)
             } else {

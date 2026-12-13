@@ -129,12 +129,15 @@ pub fn spawn_pipe_server<F>(
     let pipe_w = to_wide(pipe_name);
     let trimmed = owner_sid.trim();
     let sddl = if is_valid_sid_str(trimmed) {
-        format!("D:(A;;GA;;;SY)(A;;GA;;;{trimmed})")
+        // Grant LocalSystem full control, and owner SID strictly read/write client access (no WRITE_DAC / CREATE_PIPE_INSTANCE).
+        format!("D:(A;;GA;;;SY)(A;;GRGW;;;{trimmed})")
     } else {
-        "D:(A;;GA;;;SY)(A;;GA;;;BA)".to_string()
+        "D:(A;;GA;;;SY)(A;;GRGW;;;BA)".to_string()
     };
     let sddl_w = to_wide(&sddl);
     let handler = Arc::new(handler);
+    let active_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    const MAX_CONCURRENT_PIPE_WORKERS: usize = 32;
 
     thread::spawn(move || {
         let mut is_first = true;
@@ -180,17 +183,33 @@ pub fn spawn_pipe_server<F>(
                 None
             };
 
+            if active_workers.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_PIPE_WORKERS {
+                active_workers.fetch_sub(1, Ordering::AcqRel);
+                unsafe {
+                    DisconnectNamedPipe(handle);
+                    CloseHandle(handle);
+                }
+                continue;
+            }
             let h_fn = Arc::clone(&handler);
+            let workers = Arc::clone(&active_workers);
             let raw_handle = handle as usize;
             thread::spawn(move || {
+                struct WorkerGuard(Arc<std::sync::atomic::AtomicUsize>);
+                impl Drop for WorkerGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _guard = WorkerGuard(workers);
                 let h = raw_handle as HANDLE;
                 let mut file = unsafe { File::from_raw_handle(h as _) };
                 let mut line = String::new();
-                {
+                let read_ok = {
                     let mut reader = BufReader::new((&file).take(MAX_PIPE_LINE_BYTES));
-                    let _ = reader.read_line(&mut line);
-                }
-                if !line.trim().is_empty() {
+                    matches!(reader.read_line(&mut line), Ok(n) if n > 0 && line.ends_with('\n'))
+                };
+                if read_ok && !line.trim().is_empty() {
                     let resp = h_fn(line.trim(), client_pid);
                     let _ = file.write_all(resp.as_bytes());
                     let _ = file.write_all(b"\n");

@@ -99,24 +99,41 @@ pub fn current_user_sid() -> Result<String, String> {
 }
 
 /// Reads the volatile registry port published by `TTunHelper` and verifies SCM `SERVICE_RUNNING`.
+/// Handles legacy installations where `SERVICE_QUERY_STATUS` returns `ERROR_ACCESS_DENIED` by
+/// falling back to the volatile runtime port so in-place upgrades work cleanly.
 #[cfg(windows)]
 pub fn query_helper_state() -> HelperServiceState {
     match query_helper_scm_status() {
-        Some(true) => {
+        ScmQueryResult::Running => {
             if let Some(port) = read_helper_runtime_port() {
                 HelperServiceState::Running { port }
             } else {
-                // Service is running (e.g. Named Pipe ready) even if registry port wasn't read yet.
                 HelperServiceState::InstalledStopped
             }
         }
-        Some(false) => HelperServiceState::InstalledStopped,
-        None => HelperServiceState::NotInstalled,
+        ScmQueryResult::Stopped => HelperServiceState::InstalledStopped,
+        ScmQueryResult::AccessDenied => {
+            if let Some(port) = read_helper_runtime_port() {
+                HelperServiceState::Running { port }
+            } else {
+                HelperServiceState::InstalledStopped
+            }
+        }
+        ScmQueryResult::NotInstalled => HelperServiceState::NotInstalled,
     }
 }
 
 #[cfg(windows)]
-fn query_helper_scm_status() -> Option<bool> {
+enum ScmQueryResult {
+    Running,
+    Stopped,
+    AccessDenied,
+    NotInstalled,
+}
+
+#[cfg(windows)]
+fn query_helper_scm_status() -> ScmQueryResult {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED};
     use windows_sys::Win32::System::Services::{
         CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
         SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
@@ -126,19 +143,28 @@ fn query_helper_scm_status() -> Option<bool> {
     unsafe {
         let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
         if scm.is_null() {
-            return None;
+            return ScmQueryResult::NotInstalled;
         }
         let svc = OpenServiceW(scm, svc_name.as_ptr(), SERVICE_QUERY_STATUS);
         if svc.is_null() {
+            let err = GetLastError();
             CloseServiceHandle(scm);
-            return None;
+            return if err == ERROR_ACCESS_DENIED {
+                ScmQueryResult::AccessDenied
+            } else {
+                ScmQueryResult::NotInstalled
+            };
         }
         let mut status: SERVICE_STATUS = std::mem::zeroed();
         let running = QueryServiceStatus(svc, &mut status) != 0
             && status.dwCurrentState == SERVICE_RUNNING;
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
-        Some(running)
+        if running {
+            ScmQueryResult::Running
+        } else {
+            ScmQueryResult::Stopped
+        }
     }
 }
 
@@ -237,6 +263,13 @@ fn run_elevated_and_wait(exe: &Path, args: &str) -> Result<(), String> {
         GetExitCodeProcess(sei.hProcess, &mut exit_code);
         CloseHandle(sei.hProcess);
         if exit_code != 0 {
+            let detail = std::fs::read_to_string(std::env::temp_dir().join("t-helper-install.err"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(msg) = detail {
+                return Err(format!("TUN 权限服务安装失败：{msg}"));
+            }
             return Err(format!("TUN 权限服务安装进程返回错误码 {exit_code}"));
         }
     }

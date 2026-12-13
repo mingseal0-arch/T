@@ -291,9 +291,12 @@ mod win_service {
                 eprintln!("Usage: T-helper --install --owner-sid <SID> --core <sing-box.exe>");
                 return 2;
             }
+            let err_log = std::env::temp_dir().join("t-helper-install.err");
+            let _ = fs::remove_file(&err_log);
             match install_service(&sid, Path::new(&core)) {
                 Ok(()) => 0,
                 Err(e) => {
+                    let _ = fs::write(&err_log, &e);
                     eprintln!("Install failed: {e}");
                     1
                 }
@@ -760,11 +763,11 @@ mod win_service {
         let dst_core = install_dir.join("sing-box.exe");
 
         if normalize_path(&self_exe) != normalize_path(&dst_helper) && !files_identical(&self_exe, &dst_helper) {
-            fs::copy(&self_exe, &dst_helper)
+            copy_with_retry(&self_exe, &dst_helper)
                 .map_err(|e| format!("复制服务程序失败: {e}"))?;
         }
         if normalize_path(core_src) != normalize_path(&dst_core) && !files_identical(core_src, &dst_core) {
-            fs::copy(core_src, &dst_core)
+            copy_with_retry(core_src, &dst_core)
                 .map_err(|e| format!("复制 sing-box 内核失败: {e}"))?;
         }
         let legacy_mihomo = install_dir.join("mihomo.exe");
@@ -821,9 +824,10 @@ mod win_service {
                 CloseServiceHandle(scm);
                 return Err(format!("注册 TTunHelper 系统服务失败（错误码 {last_err}）"));
             }
-            // Grant the non-admin owner SID permission to start/stop TTunHelper on demand (zero UAC).
+            // Grant the non-admin owner SID permission to query/start/stop TTunHelper on demand (zero UAC),
+            // including `CC` (QUERY_CONFIG) and `LC` (QUERY_STATUS) so `query_helper_state()` never gets Access Denied.
             let sddl = format!(
-                "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;RPWPLORC;;;{owner_sid})"
+                "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLORC;;;{owner_sid})(A;;CCLCSWLOCRRC;;;AU)"
             );
             let sc_exe = PathBuf::from(
                 std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()),
@@ -835,9 +839,19 @@ mod win_service {
                 .creation_flags(CREATE_NO_WINDOW)
                 .output();
             if !sdset_out.as_ref().is_ok_and(|o| o.status.success()) {
+                let detail = sdset_out
+                    .as_ref()
+                    .map(|o| {
+                        format!(
+                            "{} {}",
+                            String::from_utf8_lossy(&o.stdout).trim(),
+                            String::from_utf8_lossy(&o.stderr).trim()
+                        )
+                    })
+                    .unwrap_or_default();
                 CloseServiceHandle(svc);
                 CloseServiceHandle(scm);
-                return Err("配置 TTunHelper 服务权限 (sdset) 失败".to_string());
+                return Err(format!("配置 TTunHelper 服务权限 (sdset) 失败: {detail}"));
             }
             let started = StartServiceW(svc, 0, std::ptr::null());
             let start_err = if started == 0 { GetLastError() } else { 0 };
@@ -848,6 +862,20 @@ mod win_service {
             }
         }
         Ok(())
+    }
+
+    fn copy_with_retry(src: &Path, dst: &Path) -> std::io::Result<u64> {
+        let mut last_err = None;
+        for _ in 0..15 {
+            match fs::copy(src, dst) {
+                Ok(n) => return Ok(n),
+                Err(e) => {
+                    last_err = Some(e);
+                    thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("copy failed")))
     }
 
     fn files_identical(src: &Path, dst: &Path) -> bool {

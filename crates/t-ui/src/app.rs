@@ -1763,7 +1763,7 @@ impl TApp {
             Message::ApplyScenePreset(preset) => {
                 match preset {
                     ScenePreset::Speed => {
-                        self.settings.tun_stack = t_core::config::TunStackMode::GVisor;
+                        self.settings.tun_stack = t_core::config::TunStackMode::Mixed;
                         self.settings.dns_strategy = t_core::config::DnsStrategy::FakeIp;
                         self.settings.override_dns = true;
                         self.settings.use_global_rules = true;
@@ -1775,7 +1775,7 @@ impl TApp {
                         self.settings.anti_dns_leak = false;
                         self.settings.anti_ip_leak = false;
                         self.settings.kill_switch = false;
-                        self.banner_msg = Some((false, "已应用「极速日常」预设（Fake-IP + gVisor）".to_string()));
+                        self.banner_msg = Some((false, "已应用「极速日常」预设（Fake-IP + Mixed 混合栈 + TFO）".to_string()));
                     }
                     ScenePreset::Privacy => {
                         self.settings.tun_stack = t_core::config::TunStackMode::GVisor;

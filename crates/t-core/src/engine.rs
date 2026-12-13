@@ -1664,9 +1664,9 @@ fn spawn_mihomo_direct(
 
     let mut cmd = Command::new(core_exe);
     cmd.arg("run").arg("-c").arg(config_path).arg("-D").arg(home_dir)
-        // Cap Go GC heap so sing-box stays lean even with large rulesets
-        .env("GOMEMLIMIT", "96MiB")
-        .env("GOGC", "40")
+        // Allow generous Go heap headroom so sing-box avoids GC stalls under high-throughput downloads
+        .env("GOMEMLIMIT", "256MiB")
+        .env("GOGC", "100")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));

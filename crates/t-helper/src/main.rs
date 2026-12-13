@@ -253,8 +253,8 @@ mod win_service {
             let mut cmd = Command::new(&launch_exe);
             cmd.arg("run").arg("-c").arg(&staged_cfg).arg("-D").arg(&home_canon);
             let child = cmd
-                .env("GOMEMLIMIT", "96MiB")
-                .env("GOGC", "40")
+                .env("GOMEMLIMIT", "256MiB")
+                .env("GOGC", "100")
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(log_file))
                 .stderr(Stdio::from(log_err))

@@ -384,11 +384,13 @@ pub fn build_singbox_runtime_config(
     dns_obj.insert("servers".into(), JsonValue::Array(dns_servers));
     dns_obj.insert("rules".into(), JsonValue::Array(dns_rules));
     dns_obj.insert("final".into(), JsonValue::String("dns-proxy".into()));
+    dns_obj.insert("independent_cache".into(), JsonValue::Bool(true));
     dns_obj.insert(
         "strategy".into(),
         JsonValue::String(if opts.ipv6 { "prefer_ipv4" } else { "ipv4_only" }.into()),
     );
 
+    let route_rules = coalesce_route_rules(route_rules);
     let mut route_obj = Map::new();
     route_obj.insert("auto_detect_interface".into(), JsonValue::Bool(true));
     route_obj.insert(
@@ -431,6 +433,53 @@ pub fn build_singbox_runtime_config(
         primary_group,
         nodes,
     })
+}
+
+fn coalesce_route_rules(rules: Vec<JsonValue>) -> Vec<JsonValue> {
+    const MERGE_KEYS: &[&str] = &[
+        "domain",
+        "domain_suffix",
+        "domain_keyword",
+        "domain_regex",
+        "ip_cidr",
+        "process_name",
+    ];
+    let mut out: Vec<JsonValue> = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let merged = (|| -> Option<()> {
+            let new_obj = rule.as_object()?;
+            if new_obj.len() != 2 {
+                return None;
+            }
+            let matcher_key = MERGE_KEYS.iter().copied().find(|k| new_obj.contains_key(*k))?;
+            let target_key = if new_obj.contains_key("outbound") {
+                "outbound"
+            } else if new_obj.contains_key("action") {
+                "action"
+            } else {
+                return None;
+            };
+            let new_arr = new_obj.get(matcher_key)?.as_array()?;
+            let new_target = new_obj.get(target_key)?;
+
+            let prev_obj = out.last_mut()?.as_object_mut()?;
+            if prev_obj.len() != 2 || prev_obj.get(target_key) != Some(new_target) {
+                return None;
+            }
+            let prev_arr = prev_obj.get_mut(matcher_key)?.as_array_mut()?;
+            for item in new_arr {
+                if !prev_arr.contains(item) {
+                    prev_arr.push(item.clone());
+                }
+            }
+            Some(())
+        })()
+        .is_some();
+        if !merged {
+            out.push(rule);
+        }
+    }
+    out
 }
 
 fn deduplicate_tag(base: &str, used: &mut HashSet<String>) -> String {
@@ -1206,6 +1255,13 @@ fn mihomo_proxy_to_singbox(
         _ => return None,
     };
 
+    // Enable UDP fragmentation on all proxy outbounds to prevent QUIC/UDP packet drops on large datagrams.
+    ob.insert("udp_fragment".into(), JsonValue::Bool(true));
+    // Enable TCP Fast Open on TCP-based outbounds when user enables TCP concurrency / fast dialing.
+    if opts.tcp_concurrent && !matches!(proto_label, "HY2" | "TUIC") {
+        ob.insert("tcp_fast_open".into(), JsonValue::Bool(true));
+    }
+
     let node = NodeItem {
         region_code: crate::parser::infer_region_code(&name),
         name,
@@ -1539,6 +1595,8 @@ proxies:
                 controller_secret: "tok".into(),
                 mode: ProxyMode::Rule,
                 tun_enable: true,
+                tun_stack: crate::config::TunStackMode::Mixed,
+                tcp_concurrent: true,
                 ipv6,
                 dns_strategy,
                 use_global_rules: use_global,

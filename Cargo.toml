@@ -1,18 +1,16 @@
 [workspace]
 members = [
-  "crates/orbsi-core",
-  "crates/orbsi-helper",
-  "crates/orbsi-ui",
+  "crates/t-core",
+  "crates/t-helper",
+  "crates/t-ui",
 ]
 exclude = ["tools/gen-icons"]
 resolver = "2"
 
 [workspace.package]
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
-rust-version = "1.98"
 license = "GPL-3.0-only"
-repository = "https://github.com/mingseal0-arch/T"
 
 [profile.dev]
 incremental = true

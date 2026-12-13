@@ -1,7 +1,7 @@
 # T
 
 <p align="center">
-  <img src="assets/orbsi.svg" width="112" alt="T Logo" />
+  <img src="assets/t.svg" width="112" alt="T Logo" />
 </p>
 
 > **T** — 轻量级 Windows 纯 TUN 网络代理客户端。  

@@ -1,0 +1,1284 @@
+use std::collections::HashSet;
+use std::net::IpAddr;
+
+use serde_json::{json, Map, Value as JsonValue};
+use serde_yaml_ng::Value as YamlValue;
+
+use crate::config::{DnsStrategy, NodeItem, ProxyMode};
+use crate::parser::{subscription_mapping, RuntimeConfigOptions};
+
+#[derive(Debug, Clone)]
+pub struct SingBoxConfigResult {
+    pub json: String,
+    pub primary_group: String,
+    pub nodes: Vec<NodeItem>,
+}
+
+/// Converts any supported subscription (Clash YAML, sing-box JSON, or proxy URI list) into a
+/// hardened sing-box 1.12+ JSON configuration with `experimental.clash_api` enabled so the
+/// controller client can manage nodes, modes, delay tests, traffic streams, and active connections.
+pub fn build_singbox_runtime_config(
+    raw_profile: &str,
+    opts: &RuntimeConfigOptions,
+) -> Result<SingBoxConfigResult, String> {
+    let mut map = subscription_mapping(raw_profile)?;
+    crate::providers::expand(&mut map)?;
+
+    let primary_group = "PROXY".to_string();
+    let mut outbounds: Vec<JsonValue> = Vec::new();
+    let mut node_tags: Vec<String> = Vec::new();
+    let mut nodes: Vec<NodeItem> = Vec::new();
+    let mut used_tags: HashSet<String> = HashSet::from([primary_group.clone(), "direct".to_string()]);
+
+    if let Some(proxies) = map.get("proxies").and_then(YamlValue::as_sequence) {
+        for (idx, item) in proxies.iter().enumerate() {
+            let Some(pm) = item.as_mapping() else {
+                continue;
+            };
+            if let Some((mut ob, mut node)) = mihomo_proxy_to_singbox(pm, idx + 1, opts) {
+                let unique = deduplicate_tag(&node.name, &mut used_tags);
+                if unique != node.name {
+                    node.name = unique.clone();
+                    if let Some(obj) = ob.as_object_mut() {
+                        obj.insert("tag".into(), JsonValue::String(unique));
+                    }
+                }
+                node_tags.push(node.name.clone());
+                nodes.push(node);
+                outbounds.push(ob);
+            }
+        }
+    }
+
+    if node_tags.is_empty() {
+        return Err("未在配置中解析出可用于 sing-box 的代理节点".to_string());
+    }
+
+    let mut ordered_tags = node_tags.clone();
+    if let Some(ref selected) = opts.selected_node {
+        if let Some(pos) = ordered_tags.iter().position(|t| t == selected) {
+            let tag = ordered_tags.remove(pos);
+            ordered_tags.insert(0, tag);
+        }
+    }
+
+    let mut full_outbounds = vec![
+        json!({
+            "type": "selector",
+            "tag": primary_group,
+            "outbounds": ordered_tags,
+            "default": ordered_tags[0],
+        }),
+        json!({
+            "type": "direct",
+            "tag": "direct"
+        }),
+    ];
+    full_outbounds.extend(outbounds);
+
+    let tun_mtu = match opts.tun_stack {
+        crate::config::TunStackMode::GVisor => 9000,
+        _ => 1500,
+    };
+    let mut inbounds = if opts.tun_enable {
+        vec![json!({
+            "type": "tun",
+            "tag": "tun-in",
+            "interface_name": "T",
+            "address": if opts.ipv6 {
+                json!(["172.19.0.1/30", "fdfe:dcba:9876::1/126"])
+            } else {
+                json!(["172.19.0.1/30"])
+            },
+            "mtu": tun_mtu,
+            "auto_route": true,
+            "strict_route": opts.anti_ip_leak,
+            "stack": opts.tun_stack.as_str(),
+            "route_exclude_address": [
+                "0.0.0.0/8",
+                "10.0.0.0/8",
+                "100.64.0.0/10",
+                "127.0.0.0/8",
+                "169.254.0.0/16",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "224.0.0.0/4",
+                "240.0.0.0/4",
+                "255.255.255.255/32",
+                "::1/128",
+                "fc00::/7",
+                "fe80::/10",
+                "ff00::/8"
+            ]
+        })]
+    } else {
+        vec![]
+    };
+    if opts.enable_local_proxy {
+        inbounds.push(json!({
+            "type": "mixed",
+            "tag": "mixed-in",
+            "listen": "127.0.0.1",
+            "listen_port": 7897
+        }));
+    }
+
+    let (direct_dns_server, direct_needs_bootstrap) = build_singbox_dns_server(
+        "dns-direct",
+        opts.direct_dns.first().map(String::as_str),
+        None,
+        Some("dns-local"),
+        true,
+    );
+    let (proxy_dns_server, _) = build_singbox_dns_server(
+        "dns-proxy",
+        opts.proxy_dns.first().map(String::as_str),
+        Some(&primary_group),
+        Some("dns-direct"),
+        false,
+    );
+
+    let mut dns_servers = vec![proxy_dns_server, direct_dns_server];
+    if direct_needs_bootstrap {
+        dns_servers.push(json!({
+            "tag": "dns-local",
+            "type": "local"
+        }));
+    }
+    if opts.dns_strategy == DnsStrategy::FakeIp {
+        let mut fakeip = Map::new();
+        fakeip.insert("tag".into(), JsonValue::String("dns-fakeip".into()));
+        fakeip.insert("type".into(), JsonValue::String("fakeip".into()));
+        fakeip.insert("inet4_range".into(), JsonValue::String("198.18.0.0/15".into()));
+        if opts.ipv6 {
+            fakeip.insert("inet6_range".into(), JsonValue::String("fc00::/18".into()));
+        }
+        dns_servers.push(JsonValue::Object(fakeip));
+    }
+
+    let use_srs = opts.use_global_rules && opts.tun_enable;
+    let mut dns_rules: Vec<JsonValue> = Vec::new();
+    if !opts.ipv6 {
+        dns_rules.push(json!({
+            "query_type": ["AAAA"],
+            "action": "predefined",
+            "rcode": "NOERROR"
+        }));
+    }
+    dns_rules.push(json!({
+        "clash_mode": "direct",
+        "server": "dns-direct"
+    }));
+    if opts.dns_strategy == DnsStrategy::FakeIp {
+        dns_rules.push(json!({
+            "clash_mode": "global",
+            "query_type": ["A", "AAAA"],
+            "server": "dns-fakeip"
+        }));
+    }
+    dns_rules.push(json!({
+        "clash_mode": "global",
+        "server": "dns-proxy"
+    }));
+
+    // Ensure user direct_rules domains resolve via dns-direct (critical under FakeIP for intranet domains).
+    let direct_domains: Vec<String> = opts
+        .direct_rules
+        .iter()
+        .filter_map(|raw| extract_domain_rule(raw))
+        .collect();
+    if !direct_domains.is_empty() {
+        dns_rules.push(json!({
+            "domain_suffix": direct_domains,
+            "server": "dns-direct"
+        }));
+    }
+    if use_srs {
+        dns_rules.push(json!({
+            "rule_set": ["geosite-cn"],
+            "server": "dns-direct"
+        }));
+    }
+    if opts.dns_strategy == DnsStrategy::FakeIp {
+        dns_rules.push(json!({
+            "query_type": ["A", "AAAA"],
+            "server": "dns-fakeip"
+        }));
+    }
+
+    let mut route_rules: Vec<JsonValue> = vec![
+        json!({ "action": "sniff" }),
+        json!({ "protocol": "dns", "action": "hijack-dns" }),
+        json!({ "ip_is_private": true, "outbound": "direct" }),
+    ];
+
+    if opts.anti_webrtc {
+        route_rules.push(json!({
+            "network": "udp",
+            "port": [3478, 5349, 19302, 19303, 19304, 19305],
+            "action": "reject"
+        }));
+    }
+    if opts.anti_dns_leak {
+        route_rules.push(json!({
+            "port": [853],
+            "action": "reject"
+        }));
+        route_rules.push(json!({
+            "domain": [
+                "dns.google",
+                "dns.google.com",
+                "cloudflare-dns.com",
+                "mozilla.cloudflare-dns.com",
+                "dns.quad9.net",
+                "doh.opendns.com"
+            ],
+            "outbound": primary_group
+        }));
+    }
+    if opts.anti_ip_leak {
+        if !opts.ipv6 {
+            route_rules.push(json!({
+                "ip_cidr": ["2000::/3"],
+                "action": "reject"
+            }));
+        }
+        route_rules.push(json!({
+            "network": "udp",
+            "port": [443],
+            "action": "reject"
+        }));
+    }
+
+    // Live mode switching via Clash API (`PATCH /configs {"mode": ...}`)
+    route_rules.push(json!({
+        "clash_mode": "direct",
+        "outbound": "direct"
+    }));
+    route_rules.push(json!({
+        "clash_mode": "global",
+        "outbound": primary_group
+    }));
+
+    append_user_route_rules(&mut route_rules, &opts.direct_rules, "direct");
+    append_user_route_rules(&mut route_rules, &opts.proxy_rules, &primary_group);
+
+    // Translate user global-rules.yaml (when use_global_rules) or subscription rules (when disabled)
+    if opts.use_global_rules {
+        if let Some(ref global_yaml) = opts.global_rules_yaml {
+            append_clash_rules_yaml(&mut route_rules, global_yaml, &primary_group);
+        }
+    } else if let Some(sub_rules) = map.get("rules").and_then(YamlValue::as_sequence) {
+        let lines: Vec<String> = sub_rules
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        append_clash_rule_lines(&mut route_rules, &lines, &primary_group);
+    }
+
+    let mut rule_sets: Vec<JsonValue> = Vec::new();
+    if use_srs {
+        rule_sets.push(json!({
+            "tag": "geosite-ads",
+            "type": "remote",
+            "format": "binary",
+            "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
+            "download_detour": primary_group,
+            "update_interval": "7d"
+        }));
+        rule_sets.push(json!({
+            "tag": "geosite-cn",
+            "type": "remote",
+            "format": "binary",
+            "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
+            "download_detour": primary_group,
+            "update_interval": "7d"
+        }));
+        rule_sets.push(json!({
+            "tag": "geoip-cn",
+            "type": "remote",
+            "format": "binary",
+            "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
+            "download_detour": primary_group,
+            "update_interval": "7d"
+        }));
+        route_rules.push(json!({
+            "rule_set": ["geosite-ads"],
+            "action": "reject"
+        }));
+        route_rules.push(json!({
+            "rule_set": ["geosite-cn", "geoip-cn"],
+            "outbound": "direct"
+        }));
+    }
+
+    let default_final = match opts.mode {
+        ProxyMode::Direct => "direct",
+        ProxyMode::Global | ProxyMode::Rule => &primary_group,
+    };
+
+    let mut dns_obj = Map::new();
+    dns_obj.insert("servers".into(), JsonValue::Array(dns_servers));
+    dns_obj.insert("rules".into(), JsonValue::Array(dns_rules));
+    dns_obj.insert(
+        "final".into(),
+        JsonValue::String(match opts.mode {
+            ProxyMode::Direct => "dns-direct".into(),
+            ProxyMode::Global | ProxyMode::Rule => "dns-proxy".into(),
+        }),
+    );
+    dns_obj.insert(
+        "strategy".into(),
+        JsonValue::String(if opts.ipv6 { "prefer_ipv4" } else { "ipv4_only" }.into()),
+    );
+
+    let mut route_obj = Map::new();
+    route_obj.insert("auto_detect_interface".into(), JsonValue::Bool(true));
+    route_obj.insert(
+        "default_domain_resolver".into(),
+        JsonValue::String("dns-direct".into()),
+    );
+    route_obj.insert("rules".into(), JsonValue::Array(route_rules));
+    route_obj.insert("final".into(), JsonValue::String(default_final.to_string()));
+    if !rule_sets.is_empty() {
+        route_obj.insert("rule_set".into(), JsonValue::Array(rule_sets));
+    }
+
+    let config = json!({
+        "log": {
+            "level": "warn",
+            "timestamp": true
+        },
+        "dns": JsonValue::Object(dns_obj),
+        "inbounds": inbounds,
+        "outbounds": full_outbounds,
+        "route": JsonValue::Object(route_obj),
+        "experimental": {
+            "cache_file": {
+                "enabled": true,
+                "store_fakeip": opts.dns_strategy == DnsStrategy::FakeIp
+            },
+            "clash_api": {
+                "external_controller": opts.controller_addr,
+                "secret": opts.controller_secret,
+                "default_mode": opts.mode.as_clash_mode()
+            }
+        }
+    });
+
+    let json = serde_json::to_string_pretty(&config)
+        .map_err(|e| format!("序列化 sing-box 配置失败: {e}"))?;
+
+    Ok(SingBoxConfigResult {
+        json,
+        primary_group,
+        nodes,
+    })
+}
+
+fn deduplicate_tag(base: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base} ({n})");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn split_host_and_port(raw: &str) -> (String, Option<u16>) {
+    let cleaned = raw.split('#').next().unwrap_or(raw).trim();
+    if let Some(rest) = cleaned.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+            return (host.to_string(), port);
+        }
+    }
+    // Plain IPv6 literal without brackets
+    if cleaned.parse::<std::net::Ipv6Addr>().is_ok() {
+        return (cleaned.to_string(), None);
+    }
+    if let Some((host, p)) = cleaned.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            if port > 0 && !host.is_empty() {
+                return (host.to_string(), Some(port));
+            }
+        }
+    }
+    (cleaned.to_string(), None)
+}
+
+/// Returns `(dns_server_json, used_domain_resolver)` so callers know whether `domain_resolver` is referenced.
+fn build_singbox_dns_server(
+    tag: &str,
+    raw: Option<&str>,
+    detour: Option<&str>,
+    domain_resolver: Option<&str>,
+    default_local: bool,
+) -> (JsonValue, bool) {
+    let trimmed = raw
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case("system")
+                && !s.eq_ignore_ascii_case("local")
+        });
+    let mut obj = Map::new();
+    obj.insert("tag".into(), JsonValue::String(tag.into()));
+
+    let mut fallback_local = false;
+    match trimmed {
+        None if default_local => {
+            obj.insert("type".into(), JsonValue::String("local".into()));
+            fallback_local = true;
+        }
+        None => {
+            obj.insert("type".into(), JsonValue::String("https".into()));
+            obj.insert("server".into(), JsonValue::String("dns.google".into()));
+        }
+        Some(s) if s.to_ascii_lowercase().starts_with("dhcp://") => {
+            obj.insert("type".into(), JsonValue::String("dhcp".into()));
+            fallback_local = true;
+        }
+        Some(s) if s.to_ascii_lowercase().starts_with("https://") || s.to_ascii_lowercase().starts_with("http://") => {
+            let no_frag = s.split('#').next().unwrap_or(s).trim();
+            obj.insert("type".into(), JsonValue::String("https".into()));
+            if let Ok(u) = url::Url::parse(no_frag) {
+                if let Some(host) = u.host_str() {
+                    obj.insert(
+                        "server".into(),
+                        JsonValue::String(strip_ipv6_brackets(host).to_string()),
+                    );
+                } else {
+                    obj.insert("server".into(), JsonValue::String("dns.google".into()));
+                }
+                if let Some(port) = u.port() {
+                    obj.insert("server_port".into(), JsonValue::Number(port.into()));
+                }
+                let path = u.path();
+                if !path.is_empty() && path != "/" && path != "/dns-query" {
+                    obj.insert("path".into(), JsonValue::String(path.to_string()));
+                }
+            } else {
+                obj.insert("server".into(), JsonValue::String("dns.google".into()));
+            }
+        }
+        Some(s) if s.to_ascii_lowercase().starts_with("tls://") => {
+            obj.insert("type".into(), JsonValue::String("tls".into()));
+            let rest = &s[6..];
+            let authority = rest.split('/').next().unwrap_or("8.8.8.8");
+            let (host, port) = split_host_and_port(authority);
+            obj.insert(
+                "server".into(),
+                JsonValue::String(if host.is_empty() { "8.8.8.8".into() } else { host }),
+            );
+            if let Some(p) = port {
+                obj.insert("server_port".into(), JsonValue::Number(p.into()));
+            }
+        }
+        Some(s) if s.to_ascii_lowercase().starts_with("quic://") => {
+            obj.insert("type".into(), JsonValue::String("quic".into()));
+            let rest = &s[7..];
+            let authority = rest.split('/').next().unwrap_or("dns.alidns.com");
+            let (host, port) = split_host_and_port(authority);
+            obj.insert(
+                "server".into(),
+                JsonValue::String(if host.is_empty() { "dns.alidns.com".into() } else { host }),
+            );
+            if let Some(p) = port {
+                obj.insert("server_port".into(), JsonValue::Number(p.into()));
+            }
+        }
+        Some(s) if s.to_ascii_lowercase().starts_with("tcp://") => {
+            obj.insert("type".into(), JsonValue::String("tcp".into()));
+            let rest = &s[6..];
+            let authority = rest.split('/').next().unwrap_or("223.5.5.5");
+            let (host, port) = split_host_and_port(authority);
+            obj.insert(
+                "server".into(),
+                JsonValue::String(if host.is_empty() { "223.5.5.5".into() } else { host }),
+            );
+            if let Some(p) = port {
+                obj.insert("server_port".into(), JsonValue::Number(p.into()));
+            }
+        }
+        Some(s) => {
+            let rest = if s.to_ascii_lowercase().starts_with("udp://") {
+                &s[6..]
+            } else {
+                s
+            };
+            let authority = rest.split('/').next().unwrap_or(rest);
+            let (host, port) = split_host_and_port(authority);
+            if host.is_empty() {
+                obj.insert("type".into(), JsonValue::String("local".into()));
+                fallback_local = true;
+            } else {
+                obj.insert("type".into(), JsonValue::String("udp".into()));
+                obj.insert("server".into(), JsonValue::String(host));
+                if let Some(p) = port {
+                    obj.insert("server_port".into(), JsonValue::Number(p.into()));
+                }
+            }
+        }
+    }
+
+    if let Some(d) = detour {
+        if !fallback_local {
+            obj.insert("detour".into(), JsonValue::String(d.into()));
+        }
+    }
+    let mut used_dr = false;
+    if let Some(dr) = domain_resolver {
+        if !fallback_local
+            && obj
+                .get("server")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.parse::<IpAddr>().is_err())
+        {
+            obj.insert("domain_resolver".into(), JsonValue::String(dr.into()));
+            used_dr = true;
+        }
+    }
+    (JsonValue::Object(obj), used_dr)
+}
+
+fn validate_cidr(raw: &str) -> Option<String> {
+    let (ip_s, prefix_s) = raw.split_once('/')?;
+    let ip: IpAddr = ip_s.trim().parse().ok()?;
+    let prefix: u8 = prefix_s.trim().parse().ok()?;
+    let max_prefix = match ip {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+    if prefix <= max_prefix {
+        Some(format!("{ip}/{prefix}"))
+    } else {
+        None
+    }
+}
+
+fn strip_process_name_prefix(trimmed: &str) -> Option<&str> {
+    let upper = trimmed.get(..13)?;
+    if upper.eq_ignore_ascii_case("PROCESS-NAME:") || upper.eq_ignore_ascii_case("PROCESS-NAME,") {
+        let name = trimmed[13..].trim();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn extract_domain_rule(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || strip_process_name_prefix(trimmed).is_some()
+        || trimmed.contains('/')
+        || trimmed.parse::<IpAddr>().is_ok()
+    {
+        return None;
+    }
+    let domain = trimmed
+        .trim_start_matches("*.")
+        .trim_start_matches("+.")
+        .trim_start_matches('.');
+    if domain.is_empty() || domain.contains('/') || domain.contains(',') {
+        None
+    } else {
+        Some(domain.to_string())
+    }
+}
+
+fn append_user_route_rules(out: &mut Vec<JsonValue>, entries: &[String], target: &str) {
+    for raw in entries {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(proc_name) = strip_process_name_prefix(trimmed) {
+            out.push(json!({
+                "process_name": [proc_name],
+                "outbound": target
+            }));
+            continue;
+        }
+        if let Some(cidr) = validate_cidr(trimmed) {
+            out.push(json!({
+                "ip_cidr": [cidr],
+                "outbound": target
+            }));
+        } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            let cidr = match ip {
+                IpAddr::V4(v4) => format!("{v4}/32"),
+                IpAddr::V6(v6) => format!("{v6}/128"),
+            };
+            out.push(json!({
+                "ip_cidr": [cidr],
+                "outbound": target
+            }));
+        } else if let Some(domain) = extract_domain_rule(trimmed) {
+            out.push(json!({
+                "domain_suffix": [domain],
+                "outbound": target
+            }));
+        }
+    }
+}
+
+fn append_clash_rules_yaml(out: &mut Vec<JsonValue>, yaml: &str, proxy_tag: &str) {
+    let Ok(val) = serde_yaml_ng::from_str::<YamlValue>(yaml) else {
+        return;
+    };
+    let Some(rules) = val.get("rules").and_then(YamlValue::as_sequence) else {
+        return;
+    };
+    let lines: Vec<String> = rules
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    append_clash_rule_lines(out, &lines, proxy_tag);
+}
+
+fn append_clash_rule_lines(out: &mut Vec<JsonValue>, lines: &[String], proxy_tag: &str) {
+    for line in lines {
+        let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let kind = parts[0].to_ascii_uppercase();
+        let pattern = parts[1];
+        let action_raw = parts[2].to_ascii_uppercase();
+        if pattern.is_empty() {
+            continue;
+        }
+        let mut rule = Map::new();
+        match kind.as_str() {
+            "DOMAIN" => {
+                rule.insert("domain".into(), json!([pattern]));
+            }
+            "DOMAIN-SUFFIX" => {
+                rule.insert("domain_suffix".into(), json!([pattern]));
+            }
+            "DOMAIN-KEYWORD" => {
+                rule.insert("domain_keyword".into(), json!([pattern]));
+            }
+            "IP-CIDR" | "IP-CIDR6" => {
+                let Some(cidr) = validate_cidr(pattern) else {
+                    continue;
+                };
+                rule.insert("ip_cidr".into(), json!([cidr]));
+            }
+            "PROCESS-NAME" => {
+                rule.insert("process_name".into(), json!([pattern]));
+            }
+            "DST-PORT" => {
+                let Ok(port) = pattern.parse::<u16>() else {
+                    continue;
+                };
+                rule.insert("port".into(), json!([port]));
+            }
+            _ => continue,
+        }
+        if action_raw == "DIRECT" {
+            rule.insert("outbound".into(), JsonValue::String("direct".into()));
+        } else if action_raw == "REJECT" || action_raw == "REJECT-DROP" {
+            rule.insert("action".into(), JsonValue::String("reject".into()));
+        } else {
+            rule.insert("outbound".into(), JsonValue::String(proxy_tag.to_string()));
+        }
+        out.push(JsonValue::Object(rule));
+    }
+}
+
+fn y_str(m: &serde_yaml_ng::Mapping, key: &str) -> Option<String> {
+    m.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn y_u64(m: &serde_yaml_ng::Mapping, key: &str) -> Option<u64> {
+    m.get(key).and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    })
+}
+
+fn y_port(m: &serde_yaml_ng::Mapping, key: &str) -> Option<u16> {
+    let p = y_u64(m, key)?;
+    if (1..=65535).contains(&p) {
+        Some(p as u16)
+    } else {
+        None
+    }
+}
+
+fn y_bool(m: &serde_yaml_ng::Mapping, key: &str) -> Option<bool> {
+    m.get(key).and_then(|v| {
+        v.as_bool().or_else(|| {
+            v.as_str().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => Some(true),
+                "false" | "0" | "no" => Some(false),
+                _ => None,
+            })
+        })
+    })
+}
+
+fn y_str_list(m: &serde_yaml_ng::Mapping, key: &str) -> Option<Vec<String>> {
+    let val = m.get(key)?;
+    if let Some(seq) = val.as_sequence() {
+        let items: Vec<String> = seq
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+            .collect();
+        if !items.is_empty() {
+            return Some(items);
+        }
+    } else if let Some(s) = val.as_str() {
+        let items: Vec<String> = s
+            .split(',')
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !items.is_empty() {
+            return Some(items);
+        }
+    }
+    None
+}
+
+fn parse_mbps(m: &serde_yaml_ng::Mapping, key: &str) -> Option<u64> {
+    if let Some(n) = y_u64(m, key) {
+        return (n > 0).then_some(n);
+    }
+    let s = y_str(m, key)?;
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+fn mihomo_proxy_to_singbox(
+    m: &serde_yaml_ng::Mapping,
+    idx: usize,
+    opts: &RuntimeConfigOptions,
+) -> Option<(JsonValue, NodeItem)> {
+    let kind = y_str(m, "type")?.to_ascii_lowercase();
+    let server = y_str(m, "server")?;
+    let port = y_port(m, "port")?;
+    let name = y_str(m, "name").unwrap_or_else(|| format!("Node-{idx}"));
+
+    let mut ob = Map::new();
+    ob.insert("tag".into(), JsonValue::String(name.clone()));
+    ob.insert("server".into(), JsonValue::String(server.clone()));
+    ob.insert("server_port".into(), JsonValue::Number(port.into()));
+
+    let proto_label = match kind.as_str() {
+        "vless" => {
+            ob.insert("type".into(), "vless".into());
+            ob.insert("uuid".into(), y_str(m, "uuid")?.into());
+            let flow = y_str(m, "flow").map(|f| {
+                if f.eq_ignore_ascii_case("xtls-rprx-vision-udp443") {
+                    "xtls-rprx-vision".to_string()
+                } else {
+                    f
+                }
+            });
+            let has_vision = flow.as_deref().is_some_and(|f| f.contains("vision"));
+            if let Some(f) = flow {
+                ob.insert("flow".into(), f.into());
+            }
+            if let Some(pe) = y_str(m, "packet-encoding") {
+                ob.insert("packet_encoding".into(), pe.into());
+            }
+            apply_tls_and_transport(m, &mut ob, opts.enable_tls_fragment, false);
+            if opts.enable_mux && !has_vision {
+                ob.insert(
+                    "multiplex".into(),
+                    json!({ "enabled": true, "protocol": "h2mux", "max_connections": 4, "min_streams": 4 }),
+                );
+            }
+            "VLESS"
+        }
+        "vmess" => {
+            ob.insert("type".into(), "vmess".into());
+            ob.insert("uuid".into(), y_str(m, "uuid")?.into());
+            ob.insert("alter_id".into(), y_u64(m, "alterId").unwrap_or(0).into());
+            ob.insert(
+                "security".into(),
+                y_str(m, "cipher").unwrap_or_else(|| "auto".into()).into(),
+            );
+            apply_tls_and_transport(m, &mut ob, opts.enable_tls_fragment, false);
+            if opts.enable_mux {
+                ob.insert(
+                    "multiplex".into(),
+                    json!({ "enabled": true, "protocol": "h2mux", "max_connections": 4, "min_streams": 4 }),
+                );
+            }
+            "VMess"
+        }
+        "trojan" => {
+            ob.insert("type".into(), "trojan".into());
+            ob.insert("password".into(), y_str(m, "password")?.into());
+            // Trojan implicitly uses TLS unless explicitly set to `tls: false`.
+            apply_tls_and_transport(m, &mut ob, opts.enable_tls_fragment, true);
+            if opts.enable_mux {
+                ob.insert(
+                    "multiplex".into(),
+                    json!({ "enabled": true, "protocol": "h2mux", "max_connections": 4, "min_streams": 4 }),
+                );
+            }
+            "Trojan"
+        }
+        "hysteria2" => {
+            ob.insert("type".into(), "hysteria2".into());
+            ob.insert("password".into(), y_str(m, "password")?.into());
+            if let Some(up) = parse_mbps(m, "up") {
+                ob.insert("up_mbps".into(), up.into());
+            }
+            if let Some(down) = parse_mbps(m, "down") {
+                ob.insert("down_mbps".into(), down.into());
+            }
+            if let Some(obfs_type) = y_str(m, "obfs") {
+                let mut obfs_obj = Map::new();
+                obfs_obj.insert("type".into(), obfs_type.into());
+                if let Some(pw) = y_str(m, "obfs-password") {
+                    obfs_obj.insert("password".into(), pw.into());
+                }
+                ob.insert("obfs".into(), JsonValue::Object(obfs_obj));
+            }
+            if let Some(ports) = y_str(m, "ports") {
+                let ranges: Vec<String> = ports
+                    .split(',')
+                    .map(|p| p.trim().replace('-', ":"))
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                if !ranges.is_empty() {
+                    ob.insert("server_ports".into(), json!(ranges));
+                }
+            }
+            let mut tls = Map::new();
+            tls.insert("enabled".into(), JsonValue::Bool(true));
+            if let Some(sni) = y_str(m, "sni").or_else(|| y_str(m, "servername")) {
+                tls.insert("server_name".into(), sni.into());
+            }
+            if y_bool(m, "skip-cert-verify") == Some(true) {
+                tls.insert("insecure".into(), JsonValue::Bool(true));
+            }
+            if let Some(alpn) = y_str_list(m, "alpn") {
+                tls.insert("alpn".into(), json!(alpn));
+            }
+            ob.insert("tls".into(), JsonValue::Object(tls));
+            "HY2"
+        }
+        "tuic" => {
+            ob.insert("type".into(), "tuic".into());
+            ob.insert("uuid".into(), y_str(m, "uuid")?.into());
+            if let Some(pw) = y_str(m, "password") {
+                ob.insert("password".into(), pw.into());
+            }
+            if let Some(cc) = y_str(m, "congestion-controller") {
+                ob.insert("congestion_control".into(), cc.into());
+            }
+            if let Some(mode) = y_str(m, "udp-relay-mode") {
+                ob.insert("udp_relay_mode".into(), mode.into());
+            }
+            if y_bool(m, "reduce-rtt") == Some(true) {
+                ob.insert("zero_rtt_handshake".into(), JsonValue::Bool(true));
+            }
+            let mut tls = Map::new();
+            tls.insert("enabled".into(), JsonValue::Bool(true));
+            if let Some(sni) = y_str(m, "sni").or_else(|| y_str(m, "servername")) {
+                tls.insert("server_name".into(), sni.into());
+            }
+            if y_bool(m, "skip-cert-verify") == Some(true) {
+                tls.insert("insecure".into(), JsonValue::Bool(true));
+            }
+            if let Some(alpn) = y_str_list(m, "alpn") {
+                tls.insert("alpn".into(), json!(alpn));
+            }
+            ob.insert("tls".into(), JsonValue::Object(tls));
+            "TUIC"
+        }
+        "anytls" => {
+            ob.insert("type".into(), "anytls".into());
+            ob.insert("password".into(), y_str(m, "password")?.into());
+            // AnyTLS always requires TLS.
+            apply_tls_and_transport(m, &mut ob, opts.enable_tls_fragment, true);
+            "AnyTLS"
+        }
+        "ss" | "shadowsocks" => {
+            ob.insert("type".into(), "shadowsocks".into());
+            ob.insert("method".into(), y_str(m, "cipher")?.into());
+            ob.insert("password".into(), y_str(m, "password")?.into());
+            if let Some(plugin) = y_str(m, "plugin") {
+                ob.insert("plugin".into(), plugin.into());
+                if let Some(po) = y_str(m, "plugin-opts") {
+                    ob.insert("plugin_opts".into(), po.into());
+                } else if let Some(po_map) = m.get("plugin-opts").and_then(|v| v.as_mapping()) {
+                    let mut pairs = Vec::new();
+                    for (k, v) in po_map {
+                        if let Some(ks) = k.as_str() {
+                            if let Some(vs) = v.as_str() {
+                                pairs.push(format!("{ks}={vs}"));
+                            } else if let Some(vb) = v.as_bool() {
+                                if vb {
+                                    pairs.push(ks.to_string());
+                                }
+                            } else if let Some(vu) = v.as_u64() {
+                                pairs.push(format!("{ks}={vu}"));
+                            }
+                        }
+                    }
+                    if !pairs.is_empty() {
+                        ob.insert("plugin_opts".into(), pairs.join(";").into());
+                    }
+                }
+            }
+            if opts.enable_mux {
+                ob.insert(
+                    "multiplex".into(),
+                    json!({ "enabled": true, "protocol": "h2mux", "max_connections": 4, "min_streams": 4 }),
+                );
+            }
+            "SS"
+        }
+        _ => return None,
+    };
+
+    let node = NodeItem {
+        region_code: crate::parser::infer_region_code(&name),
+        name,
+        protocol: proto_label.to_string(),
+        delay_ms: None,
+        delay_error: None,
+    };
+    Some((JsonValue::Object(ob), node))
+}
+
+fn apply_tls_and_transport(
+    m: &serde_yaml_ng::Mapping,
+    ob: &mut Map<String, JsonValue>,
+    enable_tls_fragment: bool,
+    default_tls: bool,
+) {
+    let has_reality = m.get("reality-opts").is_some();
+    let tls_enabled = match y_bool(m, "tls") {
+        Some(b) => b || has_reality,
+        None => default_tls || has_reality,
+    };
+    if tls_enabled {
+        let mut tls = Map::new();
+        tls.insert("enabled".into(), JsonValue::Bool(true));
+        if enable_tls_fragment {
+            tls.insert("fragment".into(), JsonValue::Bool(true));
+        }
+        if let Some(sni) = y_str(m, "servername").or_else(|| y_str(m, "sni")) {
+            tls.insert("server_name".into(), sni.into());
+        }
+        if y_bool(m, "skip-cert-verify") == Some(true) {
+            tls.insert("insecure".into(), JsonValue::Bool(true));
+        }
+        if let Some(alpn) = y_str_list(m, "alpn") {
+            tls.insert("alpn".into(), json!(alpn));
+        }
+        if let Some(fp) = y_str(m, "client-fingerprint") {
+            tls.insert(
+                "utls".into(),
+                json!({
+                    "enabled": true,
+                    "fingerprint": fp
+                }),
+            );
+        } else if has_reality {
+            // sing-box requires uTLS when REALITY is enabled.
+            tls.insert(
+                "utls".into(),
+                json!({
+                    "enabled": true,
+                    "fingerprint": "chrome"
+                }),
+            );
+        }
+        if let Some(reality) = m.get("reality-opts").and_then(|v| v.as_mapping()) {
+            let mut r = Map::new();
+            r.insert("enabled".into(), JsonValue::Bool(true));
+            if let Some(pk) = y_str(reality, "public-key") {
+                r.insert("public_key".into(), pk.into());
+            }
+            if let Some(sid) = y_str(reality, "short-id") {
+                r.insert("short_id".into(), sid.into());
+            }
+            tls.insert("reality".into(), JsonValue::Object(r));
+        }
+        ob.insert("tls".into(), JsonValue::Object(tls));
+    }
+
+    if let Some(net) = y_str(m, "network") {
+        match net.to_ascii_lowercase().as_str() {
+            "ws" => {
+                let ws_opts = m.get("ws-opts").and_then(|v| v.as_mapping());
+                let is_httpupgrade = ws_opts
+                    .and_then(|w| y_bool(w, "v2ray-http-upgrade"))
+                    .unwrap_or(false);
+                let mut tr = Map::new();
+                tr.insert(
+                    "type".into(),
+                    if is_httpupgrade { "httpupgrade" } else { "ws" }.into(),
+                );
+                if let Some(ws_opts) = ws_opts {
+                    if let Some(path) = y_str(ws_opts, "path") {
+                        tr.insert("path".into(), path.into());
+                    }
+                    if let Some(headers) = ws_opts.get("headers").and_then(|v| v.as_mapping()) {
+                        let mut hdrs = Map::new();
+                        let mut host_val: Option<String> = None;
+                        for (k, v) in headers {
+                            if let (Some(ks), Some(vs)) = (k.as_str(), v.as_str()) {
+                                if ks.eq_ignore_ascii_case("host") {
+                                    host_val = Some(vs.trim().to_string());
+                                }
+                                hdrs.insert(ks.to_string(), JsonValue::String(vs.trim().to_string()));
+                            }
+                        }
+                        if is_httpupgrade {
+                            if let Some(h) = host_val {
+                                tr.insert("host".into(), JsonValue::String(h));
+                            }
+                        }
+                        if !hdrs.is_empty() {
+                            tr.insert("headers".into(), JsonValue::Object(hdrs));
+                        }
+                    }
+                    if !is_httpupgrade {
+                        if let Some(ed) = y_u64(ws_opts, "max-early-data") {
+                            tr.insert("max_early_data".into(), ed.into());
+                        }
+                        if let Some(edh) = y_str(ws_opts, "early-data-header-name") {
+                            tr.insert("early_data_header_name".into(), edh.into());
+                        }
+                    }
+                }
+                ob.insert("transport".into(), JsonValue::Object(tr));
+            }
+            "httpupgrade" => {
+                let mut tr = Map::new();
+                tr.insert("type".into(), "httpupgrade".into());
+                if let Some(opts_m) = m
+                    .get("ws-opts")
+                    .or_else(|| m.get("httpupgrade-opts"))
+                    .and_then(|v| v.as_mapping())
+                {
+                    if let Some(path) = y_str(opts_m, "path") {
+                        tr.insert("path".into(), path.into());
+                    }
+                    if let Some(host) = y_str(opts_m, "host") {
+                        tr.insert("host".into(), host.into());
+                    }
+                }
+                ob.insert("transport".into(), JsonValue::Object(tr));
+            }
+            "h2" | "http" => {
+                let mut tr = Map::new();
+                tr.insert("type".into(), "http".into());
+                if let Some(h2_opts) = m
+                    .get("h2-opts")
+                    .or_else(|| m.get("http-opts"))
+                    .and_then(|v| v.as_mapping())
+                {
+                    if let Some(hosts) = y_str_list(h2_opts, "host") {
+                        tr.insert("host".into(), json!(hosts));
+                    }
+                    if let Some(path) = y_str(h2_opts, "path") {
+                        tr.insert("path".into(), path.into());
+                    } else if let Some(paths) = y_str_list(h2_opts, "path") {
+                        if let Some(first) = paths.first() {
+                            tr.insert("path".into(), first.clone().into());
+                        }
+                    }
+                }
+                ob.insert("transport".into(), JsonValue::Object(tr));
+            }
+            "grpc" => {
+                let mut tr = Map::new();
+                tr.insert("type".into(), "grpc".into());
+                if let Some(grpc_opts) = m.get("grpc-opts").and_then(|v| v.as_mapping()) {
+                    if let Some(svc) = y_str(grpc_opts, "grpc-service-name") {
+                        tr.insert("service_name".into(), svc.into());
+                    }
+                }
+                ob.insert("transport".into(), JsonValue::Object(tr));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::TunStackMode;
+
+    #[test]
+    fn builds_valid_singbox_json_with_gvisor_fakeip_and_clash_api() {
+        let yaml = r#"
+proxies:
+  - name: JP-VLESS
+    type: vless
+    server: 1.2.3.4
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tls: true
+    servername: example.com
+    reality-opts:
+      public-key: pubkey123
+      short-id: abcd
+  - name: US-HY2
+    type: hysteria2
+    server: 5.6.7.8
+    port: 443
+    password: secret
+    sni: hy.example.com
+"#;
+        let opts = RuntimeConfigOptions {
+            controller_addr: "127.0.0.1:19090".into(),
+            controller_secret: "tok".into(),
+            mode: ProxyMode::Rule,
+            tun_enable: true,
+            tun_stack: TunStackMode::GVisor,
+            dns_strategy: DnsStrategy::FakeIp,
+            direct_rules: vec!["example.cn".into(), "PROCESS-NAME,chrome.exe".into()],
+            anti_webrtc: true,
+            ..Default::default()
+        };
+        let res = build_singbox_runtime_config(yaml, &opts).unwrap();
+        assert_eq!(res.nodes.len(), 2);
+        let parsed: JsonValue = serde_json::from_str(&res.json).unwrap();
+        assert_eq!(parsed["inbounds"][0]["stack"].as_str(), Some("gvisor"));
+        assert_eq!(parsed["inbounds"][0]["mtu"].as_u64(), Some(9000));
+        assert_eq!(parsed["inbounds"][0]["address"][0].as_str(), Some("172.19.0.1/30"));
+        assert!(parsed["inbounds"][0].get("sniff").is_none());
+        assert_eq!(parsed["dns"]["servers"][2]["type"].as_str(), Some("fakeip"));
+        assert_eq!(parsed["dns"]["final"].as_str(), Some("dns-proxy"));
+        assert_eq!(
+            parsed["experimental"]["clash_api"]["external_controller"].as_str(),
+            Some("127.0.0.1:19090")
+        );
+        assert_eq!(parsed["experimental"]["cache_file"]["enabled"].as_bool(), Some(true));
+        assert_eq!(parsed["outbounds"][0]["type"].as_str(), Some("selector"));
+        assert_eq!(parsed["outbounds"][2]["type"].as_str(), Some("vless"));
+        assert_eq!(parsed["outbounds"][2]["tls"]["reality"]["enabled"].as_bool(), Some(true));
+        assert_eq!(parsed["outbounds"][2]["tls"]["utls"]["enabled"].as_bool(), Some(true));
+        assert_eq!(parsed["outbounds"][3]["type"].as_str(), Some("hysteria2"));
+        let route_rules = parsed["route"]["rules"].as_array().unwrap();
+        assert!(route_rules.iter().any(|r| r.get("process_name").is_some()));
+        assert!(route_rules.iter().any(|r| r.get("clash_mode").and_then(|v| v.as_str()) == Some("direct")));
+    }
+
+    #[test]
+    fn singbox_supports_local_mixed_port_and_all_protocols() {
+        let yaml = r#"
+proxies:
+  - { name: n1, type: vmess, server: 1.1.1.1, port: "443", uuid: 11111111-1111-1111-1111-111111111111, tls: true, network: ws, ws-opts: { path: /ws } }
+  - { name: n2, type: trojan, server: 2.2.2.2, port: 443, password: pw }
+  - { name: n3, type: tuic, server: 3.3.3.3, port: 443, uuid: 11111111-1111-1111-1111-111111111111, password: pw }
+  - { name: n4, type: anytls, server: 4.4.4.4, port: 443, password: pw }
+  - { name: n5, type: ss, server: 5.5.5.5, port: 8388, cipher: aes-128-gcm, password: pw }
+"#;
+        let opts = RuntimeConfigOptions {
+            controller_addr: "127.0.0.1:19091".into(),
+            controller_secret: "sec".into(),
+            mode: ProxyMode::Rule,
+            tun_enable: true,
+            enable_local_proxy: true,
+            enable_mux: true,
+            enable_tls_fragment: true,
+            use_global_rules: true,
+            ..Default::default()
+        };
+        let res = build_singbox_runtime_config(yaml, &opts).unwrap();
+        assert_eq!(res.nodes.len(), 5);
+        let parsed: JsonValue = serde_json::from_str(&res.json).unwrap();
+        assert_eq!(parsed["inbounds"][1]["type"].as_str(), Some("mixed"));
+        assert_eq!(parsed["inbounds"][1]["listen_port"].as_u64(), Some(7897));
+        assert_eq!(parsed["outbounds"][2]["multiplex"]["enabled"].as_bool(), Some(true));
+        assert_eq!(parsed["outbounds"][2]["tls"]["fragment"].as_bool(), Some(true));
+        // Trojan and AnyTLS must default to tls.enabled = true
+        assert_eq!(parsed["outbounds"][3]["tls"]["enabled"].as_bool(), Some(true));
+        assert_eq!(parsed["outbounds"][5]["tls"]["enabled"].as_bool(), Some(true));
+        assert_eq!(parsed["route"]["rule_set"].as_array().map(|a| a.len()), Some(3));
+        assert_eq!(parsed["dns"]["rules"][0]["query_type"][0].as_str(), Some("AAAA"));
+        assert_eq!(parsed["dns"]["rules"][0]["action"].as_str(), Some("predefined"));
+    }
+
+    #[test]
+    fn real_singbox_binary_validates_generated_runtime_configs() {
+        let sb = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("core/sing-box.exe");
+        if !sb.is_file() {
+            return;
+        }
+        let yaml = r#"
+proxies:
+  - { name: JP-VLESS, type: vless, server: 1.2.3.4, port: 443, uuid: 11111111-1111-1111-1111-111111111111, tls: true, servername: example.com }
+  - { name: US-HY2, type: hysteria2, server: 5.6.7.8, port: 443, password: secret, sni: hy.example.com }
+"#;
+        let tmp_dir = std::env::temp_dir().join(format!("t-singbox-check-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        for (dns_strategy, use_global) in [
+            (DnsStrategy::RedirHost, true),
+            (DnsStrategy::FakeIp, true),
+            (DnsStrategy::RedirHost, false),
+        ] {
+            let opts = RuntimeConfigOptions {
+                controller_addr: "127.0.0.1:0".into(),
+                controller_secret: "tok".into(),
+                mode: ProxyMode::Rule,
+                tun_enable: true,
+                dns_strategy,
+                use_global_rules: use_global,
+                anti_webrtc: true,
+                anti_dns_leak: true,
+                anti_ip_leak: true,
+                enable_local_proxy: true,
+                enable_mux: true,
+                ..Default::default()
+            };
+            let res = build_singbox_runtime_config(yaml, &opts).unwrap();
+            let cfg_path = tmp_dir.join(format!("cfg_{dns_strategy:?}_{use_global}.json"));
+            std::fs::write(&cfg_path, res.json.as_bytes()).unwrap();
+            let out = std::process::Command::new(&sb)
+                .arg("check")
+                .arg("-c")
+                .arg(&cfg_path)
+                .arg("-D")
+                .arg(&tmp_dir)
+                .output()
+                .expect("run sing-box check");
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.status.success(),
+                "sing-box check failed:\n{combined}\nJSON:\n{}",
+                res.json
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}

@@ -27,10 +27,9 @@ jobs:
       - name: Generate T icons
         run: cargo run --manifest-path tools/gen-icons/Cargo.toml --locked
 
-      - name: Run orbsi-core and helper unit tests
+      - name: Run workspace unit and integration tests
         run: |
-          cargo test -p orbsi-core --lib --locked
-          cargo test -p orbsi-helper --locked
+          cargo test --workspace --locked
 
       - name: Build release binaries
         run: cargo build --release --locked --workspace
@@ -62,7 +61,7 @@ jobs:
           Write-Host "Fetched sing-box $($rel.tag_name) ($size bytes, sha256=$hash)"
 
       - name: Validate generated sing-box configs with sing-box.exe
-        run: cargo test -p orbsi-core --lib real_singbox_binary_validates_generated_runtime_configs --locked
+        run: cargo test -p t-core --lib real_singbox_binary_validates_generated_runtime_configs --locked
 
       - name: Sign binaries (if SIGNING_PFX_B64 secret is configured)
         shell: pwsh
@@ -84,6 +83,18 @@ jobs:
             "target/release/T-helper.exe" `
             "core/sing-box.exe"
           if ($LASTEXITCODE -ne 0) { throw "signtool failed for binaries" }
+          # Recompute core-manifest.json after Authenticode signing modifies core/sing-box.exe
+          $existingManifest = Get-Content -LiteralPath "core/core-manifest.json" -Raw | ConvertFrom-Json
+          $signedHash = (Get-FileHash -LiteralPath "core/sing-box.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $signedSize = (Get-Item -LiteralPath "core/sing-box.exe").Length
+          $updatedManifest = @{
+            asset_name = $existingManifest.asset_name
+            sha256     = $signedHash
+            version    = $existingManifest.version
+            size       = $signedSize
+          } | ConvertTo-Json
+          Set-Content -LiteralPath "core/core-manifest.json" -Value $updatedManifest -Encoding UTF8
+          Write-Host "Updated core-manifest.json after signing ($signedSize bytes, sha256=$signedHash)"
 
       - name: Package portable zip
         shell: pwsh

@@ -4,7 +4,7 @@ use std::path::Path;
 /// T 品牌图标：深海蓝圆角方块 + 极简几何「T」字标与微光描边。
 ///
 /// `small = true` 生成 ≤32px 用的加粗简化版，保证任务栏 / 托盘尺寸下轮廓锐利清晰。
-fn build_orbsi_svg(small: bool) -> String {
+fn build_t_svg(small: bool) -> String {
     let (bar_h, stem_w, pad_x, top_y, bot_y) = if small {
         (68, 76, 108, 120, 404)
     } else {
@@ -132,12 +132,12 @@ fn main() {
     let assets_dir = assets_dir.as_path();
     fs::create_dir_all(assets_dir).expect("mkdir assets");
 
-    let svg = build_orbsi_svg(false);
-    fs::write(assets_dir.join("orbsi.svg"), svg.as_bytes()).expect("write orbsi.svg");
+    let svg = build_t_svg(false);
+    fs::write(assets_dir.join("t.svg"), svg.as_bytes()).expect("write t.svg");
 
     let opts = resvg::usvg::Options::default();
     let tree_full = resvg::usvg::Tree::from_data(svg.as_bytes(), &opts).expect("parse svg");
-    let tree_small = resvg::usvg::Tree::from_data(build_orbsi_svg(true).as_bytes(), &opts).expect("parse small svg");
+    let tree_small = resvg::usvg::Tree::from_data(build_t_svg(true).as_bytes(), &opts).expect("parse small svg");
     // ≤32px 用简化放大版，其余用完整版。
     let pick = |sz: u32| if sz <= 32 { &tree_small } else { &tree_full };
 
@@ -148,22 +148,22 @@ fn main() {
         let img = ico::IconImage::from_rgba_data(sz, sz, rgba);
         icon_dir.add_entry(ico::IconDirEntry::encode(&img).expect("encode ico entry"));
     }
-    let mut ico_file = File::create(assets_dir.join("orbsi.ico")).expect("create orbsi.ico");
-    icon_dir.write(&mut ico_file).expect("write orbsi.ico");
+    let mut ico_file = File::create(assets_dir.join("t.ico")).expect("create t.ico");
+    icon_dir.write(&mut ico_file).expect("write t.ico");
 
     // 2. Exact DPI-bucketed supersampled PNGs for crisp titlebar logo (zero >1.3x GPU downscale!)
     for &sz in &[24u32, 32, 40, 48, 64, 256] {
         let rgba = render_rgba(pick(sz), sz);
-        write_png(&assets_dir.join(format!("orbsi-{sz}.png")), sz, &rgba);
+        write_png(&assets_dir.join(format!("t-{sz}.png")), sz, &rgba);
     }
 
     // 3. System tray active & dormant 32px RGBA + preview PNG
     let rgba_32 = render_rgba(pick(32), 32);
-    write_png(&assets_dir.join("orbsi-tray-on.png"), 32, &rgba_32);
+    write_png(&assets_dir.join("t-tray-on.png"), 32, &rgba_32);
     let gray_32 = to_dormant_grayscale(&rgba_32);
-    write_png(&assets_dir.join("orbsi-tray-off.png"), 32, &gray_32);
+    write_png(&assets_dir.join("t-tray-off.png"), 32, &gray_32);
     fs::write(assets_dir.join("tray-on-32.rgba"), &rgba_32).expect("write tray-on");
     fs::write(assets_dir.join("tray-off-32.rgba"), &gray_32).expect("write tray-off");
 
-    println!("Generated Orbsi corona icons successfully!");
+    println!("Generated T icons successfully!");
 }

@@ -1,0 +1,30 @@
+[package]
+name = "t-helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "T LocalSystem Windows service that manages the sing-box TUN core with zero system proxy writes"
+
+[[bin]]
+name = "T-helper"
+path = "src/main.rs"
+
+[dependencies]
+t-core = { path = "../t-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_Networking_WinSock",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Environment",
+  "Win32_System_JobObjects",
+  "Win32_System_Registry",
+  "Win32_System_Services",
+  "Win32_System_Threading",
+] }

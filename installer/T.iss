@@ -57,7 +57,7 @@ WizardStyle=modern dynamic windows11
 #else
 WizardStyle=modern
 #endif
-SetupIconFile=..\assets\orbsi.ico
+SetupIconFile=..\assets\t.ico
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName}
 

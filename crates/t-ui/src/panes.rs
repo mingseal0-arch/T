@@ -2091,7 +2091,6 @@ pub fn settings_modal(s: Style) -> AnyElement {
                                         let v = add_proxy_draft.get_untracked();
                                         if !v.trim().is_empty() {
                                             add_proxy_ui.send(Message::AddProxyRuleValue(v));
-                                            add_proxy_ui.send(Message::DirectRuleInputChanged(String::new()));
                                         }
                                     })
                                     .child(s.text("代理", 12., p.accent, true)),

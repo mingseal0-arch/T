@@ -1616,9 +1616,14 @@ impl TApp {
                 }
             }
             Message::AddProxyRuleValue(raw) => {
-                if self.add_user_rule(&raw, true) && self.is_connected() {
-                    if let Some(raw_yaml) = self.active_raw_yaml.clone() {
-                        return self.start_connect(raw_yaml);
+                if self.add_user_rule(&raw, true) {
+                    if self.direct_rule_draft == raw {
+                        self.direct_rule_draft.clear();
+                    }
+                    if self.is_connected() {
+                        if let Some(raw_yaml) = self.active_raw_yaml.clone() {
+                            return self.start_connect(raw_yaml);
+                        }
                     }
                 }
             }

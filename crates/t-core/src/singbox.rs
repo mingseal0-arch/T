@@ -326,32 +326,53 @@ pub fn build_singbox_runtime_config(
             "download_detour": primary_group,
             "update_interval": "7d"
         }));
-        // Place ad blocking before global/cn direct rules so .cn ad domains are blocked too.
-        route_rules.push(json!({
-            "rule_set": ["geosite-ads"],
-            "action": "reject"
-        }));
     }
 
     let skip_fc00_for_fakeip = opts.ipv6 && opts.dns_strategy == DnsStrategy::FakeIp;
+    let mut emitted_ads_srs = false;
+    let mut emitted_cn_srs = false;
     // Translate user global-rules.yaml (when use_global_rules) or subscription rules (when disabled)
     if opts.use_global_rules {
         if let Some(ref global_yaml) = opts.global_rules_yaml {
-            append_clash_rules_yaml(&mut route_rules, global_yaml, &primary_group, skip_fc00_for_fakeip, use_srs);
+            let (ads, cn) = append_clash_rules_yaml(
+                &mut route_rules,
+                global_yaml,
+                &primary_group,
+                skip_fc00_for_fakeip,
+                use_srs,
+            );
+            emitted_ads_srs = ads;
+            emitted_cn_srs = cn;
         }
     } else if let Some(sub_rules) = map.get("rules").and_then(YamlValue::as_sequence) {
         let lines: Vec<String> = sub_rules
             .iter()
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect();
-        append_clash_rule_lines(&mut route_rules, &lines, &primary_group, skip_fc00_for_fakeip, use_srs);
+        let (ads, cn) = append_clash_rule_lines(
+            &mut route_rules,
+            &lines,
+            &primary_group,
+            skip_fc00_for_fakeip,
+            use_srs,
+        );
+        emitted_ads_srs = ads;
+        emitted_cn_srs = cn;
     }
 
     if use_srs {
-        route_rules.push(json!({
-            "rule_set": ["geosite-cn", "geoip-cn"],
-            "outbound": "direct"
-        }));
+        if !emitted_ads_srs {
+            route_rules.push(json!({
+                "rule_set": ["geosite-ads"],
+                "action": "reject"
+            }));
+        }
+        if !emitted_cn_srs {
+            route_rules.push(json!({
+                "rule_set": ["geosite-cn", "geoip-cn"],
+                "outbound": "direct"
+            }));
+        }
     }
 
     // Always keep route.final = primary_group and dns.final = dns-proxy so live Clash API
@@ -677,18 +698,18 @@ fn append_clash_rules_yaml(
     proxy_tag: &str,
     skip_fc00_for_fakeip: bool,
     use_srs: bool,
-) {
+) -> (bool, bool) {
     let Ok(val) = serde_yaml_ng::from_str::<YamlValue>(yaml) else {
-        return;
+        return (false, false);
     };
     let Some(rules) = val.get("rules").and_then(YamlValue::as_sequence) else {
-        return;
+        return (false, false);
     };
     let lines: Vec<String> = rules
         .iter()
         .filter_map(|v| v.as_str().map(str::to_string))
         .collect();
-    append_clash_rule_lines(out, &lines, proxy_tag, skip_fc00_for_fakeip, use_srs);
+    append_clash_rule_lines(out, &lines, proxy_tag, skip_fc00_for_fakeip, use_srs)
 }
 
 fn append_clash_rule_lines(
@@ -697,7 +718,9 @@ fn append_clash_rule_lines(
     proxy_tag: &str,
     skip_fc00_for_fakeip: bool,
     use_srs: bool,
-) {
+) -> (bool, bool) {
+    let mut emitted_ads = false;
+    let mut emitted_cn = false;
     for line in lines {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -743,9 +766,27 @@ fn append_clash_rule_lines(
                 }
                 rule.insert("ip_cidr".into(), json!([cidr]));
             }
+            "RULE-SET" => {
+                if !use_srs {
+                    continue;
+                }
+                if pattern.eq_ignore_ascii_case("ads") {
+                    rule.insert("rule_set".into(), json!(["geosite-ads"]));
+                    emitted_ads = true;
+                } else if pattern.eq_ignore_ascii_case("cn_domain") {
+                    rule.insert("rule_set".into(), json!(["geosite-cn"]));
+                    emitted_cn = true;
+                } else if pattern.eq_ignore_ascii_case("cn_ip") {
+                    rule.insert("rule_set".into(), json!(["geoip-cn"]));
+                    emitted_cn = true;
+                } else {
+                    continue;
+                }
+            }
             "GEOIP" => {
                 if use_srs && pattern.eq_ignore_ascii_case("CN") {
                     rule.insert("rule_set".into(), json!(["geoip-cn"]));
+                    emitted_cn = true;
                 } else {
                     continue;
                 }
@@ -753,8 +794,10 @@ fn append_clash_rule_lines(
             "GEOSITE" => {
                 if use_srs && pattern.eq_ignore_ascii_case("CN") {
                     rule.insert("rule_set".into(), json!(["geosite-cn"]));
+                    emitted_cn = true;
                 } else if use_srs && pattern.eq_ignore_ascii_case("CATEGORY-ADS-ALL") {
                     rule.insert("rule_set".into(), json!(["geosite-ads"]));
+                    emitted_ads = true;
                 } else {
                     continue;
                 }
@@ -779,6 +822,7 @@ fn append_clash_rule_lines(
         }
         out.push(JsonValue::Object(rule));
     }
+    (emitted_ads, emitted_cn)
 }
 
 /// Translates Clash `AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claude.ai)),REJECT`
@@ -834,8 +878,12 @@ fn parse_clash_and_rule(rest: &str, proxy_tag: &str) -> Option<JsonValue> {
                             m.insert("domain_keyword".into(), json!([v]));
                         }
                         "IP-CIDR" | "IP-CIDR6" => {
-                            let cidr = validate_cidr(v)?;
+                            let cidr_raw = v.split(',').next().unwrap_or(v).trim();
+                            let cidr = validate_cidr(cidr_raw)?;
                             m.insert("ip_cidr".into(), json!([cidr]));
+                        }
+                        "PROCESS-NAME" => {
+                            m.insert("process_name".into(), json!([v]));
                         }
                         _ => return None,
                     }
@@ -1481,18 +1529,21 @@ proxies:
 "#;
         let tmp_dir = std::env::temp_dir().join(format!("t-singbox-check-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
-        for (dns_strategy, use_global) in [
-            (DnsStrategy::RedirHost, true),
-            (DnsStrategy::FakeIp, true),
-            (DnsStrategy::RedirHost, false),
+        for (dns_strategy, use_global, ipv6) in [
+            (DnsStrategy::RedirHost, true, false),
+            (DnsStrategy::FakeIp, true, true),
+            (DnsStrategy::RedirHost, false, false),
         ] {
             let opts = RuntimeConfigOptions {
                 controller_addr: "127.0.0.1:0".into(),
                 controller_secret: "tok".into(),
                 mode: ProxyMode::Rule,
                 tun_enable: true,
+                ipv6,
                 dns_strategy,
                 use_global_rules: use_global,
+                global_rules_yaml: use_global
+                    .then(|| crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.to_string()),
                 anti_webrtc: true,
                 anti_dns_leak: true,
                 anti_ip_leak: true,
@@ -1501,7 +1552,7 @@ proxies:
                 ..Default::default()
             };
             let res = build_singbox_runtime_config(yaml, &opts).unwrap();
-            let cfg_path = tmp_dir.join(format!("cfg_{dns_strategy:?}_{use_global}.json"));
+            let cfg_path = tmp_dir.join(format!("cfg_{dns_strategy:?}_{use_global}_{ipv6}.json"));
             std::fs::write(&cfg_path, res.json.as_bytes()).unwrap();
             let out = std::process::Command::new(&sb)
                 .arg("check")

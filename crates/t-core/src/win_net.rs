@@ -138,7 +138,7 @@ fn query_helper_scm_status() -> ScmQueryResult {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED};
     use windows_sys::Win32::System::Services::{
         CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
-        SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
+        SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
     };
 
     let svc_name = to_wide(HELPER_SERVICE_NAME);
@@ -158,11 +158,14 @@ fn query_helper_scm_status() -> ScmQueryResult {
             };
         }
         let mut status: SERVICE_STATUS = std::mem::zeroed();
-        let running = QueryServiceStatus(svc, &mut status) != 0
-            && status.dwCurrentState == SERVICE_RUNNING;
+        let state = if QueryServiceStatus(svc, &mut status) != 0 {
+            status.dwCurrentState
+        } else {
+            0
+        };
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
-        if running {
+        if state == SERVICE_RUNNING || state == SERVICE_START_PENDING {
             ScmQueryResult::Running
         } else {
             ScmQueryResult::Stopped

@@ -113,7 +113,14 @@ mod win_service {
             let mut ks = self.wfp_ks.lock().unwrap_or_else(|e| e.into_inner());
             if enable {
                 if ks.is_none() {
-                    let allowed_app = self.core_exe.is_file().then_some(self.core_exe.as_path());
+                    let sb = install_root_dir().join("sing-box.exe");
+                    let allowed_app = if sb.is_file() {
+                        Some(sb.as_path())
+                    } else if self.core_exe.is_file() {
+                        Some(self.core_exe.as_path())
+                    } else {
+                        None
+                    };
                     *ks = Some(crate::wfp::WfpKillSwitch::engage(allowed_app)?);
                 }
             } else {
@@ -145,7 +152,6 @@ mod win_service {
         }
 
         fn stop_core_if_generation(&self, gen_id: u64) {
-            let mut stopped = false;
             {
                 let mut guard = self.managed.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.as_ref().is_some_and(|mc| mc.generation == gen_id)
@@ -153,12 +159,12 @@ mod win_service {
                 {
                     let _ = mc.child.kill();
                     let _ = mc.child.wait();
-                    stopped = true;
                 }
             }
-            // If T.exe crashed or exited while WFP Kill Switch was engaged, release WFP filters
-            // so the user is never left permanently disconnected from the internet.
-            if stopped {
+            // If T.exe crashed or exited while WFP Kill Switch was engaged (even after `helper_stop`
+            // already cleared `self.managed`), release WFP filters so the user is never left offline.
+            let current_gen = *self.generation.lock().unwrap_or_else(|e| e.into_inner());
+            if current_gen == gen_id {
                 let mut ks = self.wfp_ks.lock().unwrap_or_else(|e| e.into_inner());
                 ks.take();
             }

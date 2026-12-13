@@ -94,6 +94,7 @@ pub fn build_singbox_runtime_config(
             "auto_route": true,
             "strict_route": opts.anti_ip_leak,
             "stack": opts.tun_stack.as_str(),
+            "udp_timeout": "2m",
             "route_exclude_address": if opts.dns_strategy == DnsStrategy::FakeIp {
                 json!([
                     "0.0.0.0/8",

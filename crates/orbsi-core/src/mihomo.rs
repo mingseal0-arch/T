@@ -1294,6 +1294,7 @@ impl ProxyEngine {
         let resp = self
             .http
             .get(format!("http://127.0.0.1:{port}/ping"))
+            .header("X-T-Helper-Req", "1")
             .timeout(Duration::from_secs(2))
             .send()
             .await
@@ -1325,6 +1326,7 @@ impl ProxyEngine {
         let resp = self
             .http
             .post(format!("http://127.0.0.1:{port}/start"))
+            .header("X-T-Helper-Req", "1")
             .json(&req)
             .timeout(Duration::from_secs(6))
             .send()
@@ -1350,6 +1352,7 @@ impl ProxyEngine {
         let resp = self
             .http
             .post(format!("http://127.0.0.1:{port}/stop"))
+            .header("X-T-Helper-Req", "1")
             .timeout(Duration::from_secs(3))
             .send()
             .await

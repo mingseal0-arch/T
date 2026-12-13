@@ -530,4 +530,29 @@ proxies:
         assert_eq!(parsed["outbounds"][3]["tls"]["reality"]["enabled"].as_bool(), Some(true));
         assert_eq!(parsed["outbounds"][4]["type"].as_str(), Some("hysteria2"));
     }
+
+    #[test]
+    fn singbox_supports_local_mixed_port_and_all_protocols() {
+        let yaml = r#"
+proxies:
+  - { name: n1, type: vmess, server: 1.1.1.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, tls: true, network: ws, ws-opts: { path: /ws } }
+  - { name: n2, type: trojan, server: 2.2.2.2, port: 443, password: pw }
+  - { name: n3, type: tuic, server: 3.3.3.3, port: 443, uuid: 11111111-1111-1111-1111-111111111111, password: pw }
+  - { name: n4, type: anytls, server: 4.4.4.4, port: 443, password: pw, tls: true }
+  - { name: n5, type: ss, server: 5.5.5.5, port: 8388, cipher: aes-128-gcm, password: pw }
+"#;
+        let opts = RuntimeConfigOptions {
+            controller_addr: "127.0.0.1:19091".into(),
+            controller_secret: "sec".into(),
+            mode: ProxyMode::Rule,
+            tun_enable: true,
+            enable_local_proxy: true,
+            ..Default::default()
+        };
+        let res = build_singbox_runtime_config(yaml, &opts).unwrap();
+        assert_eq!(res.nodes.len(), 5);
+        let parsed: JsonValue = serde_json::from_str(&res.json).unwrap();
+        assert_eq!(parsed["inbounds"][1]["type"].as_str(), Some("mixed"));
+        assert_eq!(parsed["inbounds"][1]["listen_port"].as_u64(), Some(7897));
+    }
 }

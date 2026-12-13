@@ -538,11 +538,23 @@ impl AppPaths {
         let Ok(raw) = fs::read_to_string(&self.profiles_index_file) else {
             return Vec::new();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        let mut list: Vec<ProfileMeta> = serde_json::from_str(&raw).unwrap_or_default();
+        for p in &mut list {
+            if let ProfileSource::Url { url } = &mut p.source {
+                *url = crate::dpapi::unprotect_str(url);
+            }
+        }
+        list
     }
 
     pub fn save_profiles_index(&self, profiles: &[ProfileMeta]) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(profiles)
+        let mut protected: Vec<ProfileMeta> = profiles.to_vec();
+        for p in &mut protected {
+            if let ProfileSource::Url { url } = &mut p.source {
+                *url = crate::dpapi::protect_str(url);
+            }
+        }
+        let json = serde_json::to_string_pretty(&protected)
             .map_err(|e| format!("序列化订阅列表失败: {e}"))?;
         atomic_write(&self.profiles_index_file, json.as_bytes())
     }

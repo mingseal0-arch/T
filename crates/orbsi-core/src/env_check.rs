@@ -294,6 +294,45 @@ fn windows_checks(report: &mut EnvironmentCheckReport) {
             "检测到第三方网络过滤驱动（杀软/防火墙/加速器等），若出现断流建议切换至兼容模式或将本程序加入排除项".to_string(),
         );
     }
+
+    // D. Check Windows Smart Multi-Homed Name Resolution (SMHNR) policy
+    unsafe {
+        let dns_policy_key =
+            to_wide(r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient");
+        let val_name = to_wide("DisableSmartNameResolution");
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let mut smhnr_disabled = false;
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            dns_policy_key.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        ) == 0
+        {
+            let mut dtype: u32 = 0;
+            let mut data: u32 = 0;
+            let mut size: u32 = std::mem::size_of::<u32>() as u32;
+            if RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut dtype,
+                &mut data as *mut u32 as *mut u8,
+                &mut size,
+            ) == 0
+                && data == 1
+            {
+                smhnr_disabled = true;
+            }
+            RegCloseKey(hkey);
+        }
+        if !smhnr_disabled {
+            report.warnings.push(
+                "Windows 智能多宿主名称解析 (SMHNR) 未禁用，多网卡环境下建议开启防 DNS 泄露或 Kill Switch".to_string(),
+            );
+        }
+    }
 }
 
 #[cfg(test)]

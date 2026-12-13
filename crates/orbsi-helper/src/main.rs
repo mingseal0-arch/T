@@ -450,6 +450,7 @@ mod win_service {
         let path = parts.next().unwrap_or("");
 
         let mut content_len: usize = 0;
+        let mut has_csrf_hdr = false;
         loop {
             let mut h = String::new();
             match reader.read_line(&mut h) {
@@ -461,10 +462,22 @@ mod win_service {
                     if let Some((k, v)) = h.split_once(':') {
                         if k.trim().eq_ignore_ascii_case("content-length") {
                             content_len = v.trim().parse().unwrap_or(0).min(128 * 1024);
+                        } else if k.trim().eq_ignore_ascii_case("x-t-helper-req")
+                            && v.trim() == "1"
+                        {
+                            has_csrf_hdr = true;
                         }
                     }
                 }
             }
+        }
+        if !has_csrf_hdr {
+            write_json_response(
+                &mut stream,
+                "403 Forbidden",
+                r#"{"ok":false,"error":"forbidden: missing X-T-Helper-Req"}"#,
+            );
+            return;
         }
 
         let mut body = vec![0u8; content_len];

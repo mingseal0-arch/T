@@ -291,7 +291,7 @@ fn append_user_route_rules(out: &mut Vec<JsonValue>, entries: &[String], target:
 }
 
 fn y_str(m: &serde_yaml_ng::Mapping, key: &str) -> Option<String> {
-    m.get(YamlValue::String(key.into()))
+    m.get(key)
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -299,13 +299,11 @@ fn y_str(m: &serde_yaml_ng::Mapping, key: &str) -> Option<String> {
 }
 
 fn y_u64(m: &serde_yaml_ng::Mapping, key: &str) -> Option<u64> {
-    m.get(YamlValue::String(key.into()))
-        .and_then(|v| v.as_u64())
+    m.get(key).and_then(|v| v.as_u64())
 }
 
 fn y_bool(m: &serde_yaml_ng::Mapping, key: &str) -> Option<bool> {
-    m.get(YamlValue::String(key.into()))
-        .and_then(|v| v.as_bool())
+    m.get(key).and_then(|v| v.as_bool())
 }
 
 fn mihomo_proxy_to_singbox(
@@ -407,8 +405,7 @@ fn mihomo_proxy_to_singbox(
 }
 
 fn apply_tls_and_transport(m: &serde_yaml_ng::Mapping, ob: &mut Map<String, JsonValue>) {
-    let tls_enabled = y_bool(m, "tls") == Some(true)
-        || m.get(YamlValue::String("reality-opts".into())).is_some();
+    let tls_enabled = y_bool(m, "tls") == Some(true) || m.get("reality-opts").is_some();
     if tls_enabled {
         let mut tls = Map::new();
         tls.insert("enabled".into(), JsonValue::Bool(true));
@@ -427,10 +424,7 @@ fn apply_tls_and_transport(m: &serde_yaml_ng::Mapping, ob: &mut Map<String, Json
                 }),
             );
         }
-        if let Some(reality) = m
-            .get(YamlValue::String("reality-opts".into()))
-            .and_then(|v| v.as_mapping())
-        {
+        if let Some(reality) = m.get("reality-opts").and_then(|v| v.as_mapping()) {
             let mut r = Map::new();
             r.insert("enabled".into(), JsonValue::Bool(true));
             if let Some(pk) = y_str(reality, "public-key") {
@@ -449,17 +443,11 @@ fn apply_tls_and_transport(m: &serde_yaml_ng::Mapping, ob: &mut Map<String, Json
             "ws" => {
                 let mut tr = Map::new();
                 tr.insert("type".into(), "ws".into());
-                if let Some(ws_opts) = m
-                    .get(YamlValue::String("ws-opts".into()))
-                    .and_then(|v| v.as_mapping())
-                {
+                if let Some(ws_opts) = m.get("ws-opts").and_then(|v| v.as_mapping()) {
                     if let Some(path) = y_str(ws_opts, "path") {
                         tr.insert("path".into(), path.into());
                     }
-                    if let Some(headers) = ws_opts
-                        .get(YamlValue::String("headers".into()))
-                        .and_then(|v| v.as_mapping())
-                    {
+                    if let Some(headers) = ws_opts.get("headers").and_then(|v| v.as_mapping()) {
                         if let Some(host) = y_str(headers, "Host") {
                             tr.insert("headers".into(), json!({ "Host": host }));
                         }
@@ -470,10 +458,7 @@ fn apply_tls_and_transport(m: &serde_yaml_ng::Mapping, ob: &mut Map<String, Json
             "grpc" => {
                 let mut tr = Map::new();
                 tr.insert("type".into(), "grpc".into());
-                if let Some(grpc_opts) = m
-                    .get(YamlValue::String("grpc-opts".into()))
-                    .and_then(|v| v.as_mapping())
-                {
+                if let Some(grpc_opts) = m.get("grpc-opts").and_then(|v| v.as_mapping()) {
                     if let Some(svc) = y_str(grpc_opts, "grpc-service-name") {
                         tr.insert("service_name".into(), svc.into());
                     }
@@ -526,16 +511,16 @@ proxies:
         let res = build_singbox_runtime_config(yaml, &opts).unwrap();
         assert_eq!(res.nodes.len(), 2);
         let parsed: JsonValue = serde_json::from_str(&res.json).unwrap();
-        assert_eq!(parsed["inbounds"][0]["stack"], "gvisor");
-        assert_eq!(parsed["inbounds"][0]["mtu"], 9000);
-        assert_eq!(parsed["dns"]["fakeip"]["enabled"], true);
+        assert_eq!(parsed["inbounds"][0]["stack"].as_str(), Some("gvisor"));
+        assert_eq!(parsed["inbounds"][0]["mtu"].as_u64(), Some(9000));
+        assert_eq!(parsed["dns"]["fakeip"]["enabled"].as_bool(), Some(true));
         assert_eq!(
-            parsed["experimental"]["clash_api"]["external_controller"],
-            "127.0.0.1:19090"
+            parsed["experimental"]["clash_api"]["external_controller"].as_str(),
+            Some("127.0.0.1:19090")
         );
-        assert_eq!(parsed["outbounds"][0]["type"], "selector");
-        assert_eq!(parsed["outbounds"][3]["type"], "vless");
-        assert_eq!(parsed["outbounds"][3]["tls"]["reality"]["enabled"], true);
-        assert_eq!(parsed["outbounds"][4]["type"], "hysteria2");
+        assert_eq!(parsed["outbounds"][0]["type"].as_str(), Some("selector"));
+        assert_eq!(parsed["outbounds"][3]["type"].as_str(), Some("vless"));
+        assert_eq!(parsed["outbounds"][3]["tls"]["reality"]["enabled"].as_bool(), Some(true));
+        assert_eq!(parsed["outbounds"][4]["type"].as_str(), Some("hysteria2"));
     }
 }

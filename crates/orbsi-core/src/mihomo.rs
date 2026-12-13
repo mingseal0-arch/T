@@ -1846,6 +1846,8 @@ pub fn export_diagnostics_report(
         report.push_str(&format!("系统代理警告: {:?}\n", crate::win_net::detect_system_proxy_warning()));
         report.push_str(&format!("管理员权限: {}\n", crate::win_net::is_process_elevated()));
     }
+    report.push('\n');
+    report.push_str(&crate::env_check::run_environment_conflict_check().format_summary());
     report.push_str("\n=== 最近内核日志 (已脱敏) ===\n");
     let log_summary = format_mihomo_log_summary(&paths.runtime_log_path());
     if log_summary.is_empty() {

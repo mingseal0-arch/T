@@ -1,5 +1,6 @@
 pub mod config;
 pub mod core_binary;
+pub mod env_check;
 pub mod global_rules;
 pub mod helper_proto;
 pub mod mihomo;

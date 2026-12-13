@@ -528,11 +528,11 @@ mod win_service {
         let dst_helper = install_dir.join("T-helper.exe");
         let dst_core = install_dir.join("mihomo.exe");
 
-        if normalize_path(&self_exe) != normalize_path(&dst_helper) {
+        if normalize_path(&self_exe) != normalize_path(&dst_helper) && !files_identical(&self_exe, &dst_helper) {
             fs::copy(&self_exe, &dst_helper)
                 .map_err(|e| format!("复制服务程序失败: {e}"))?;
         }
-        if normalize_path(core_src) != normalize_path(&dst_core) {
+        if normalize_path(core_src) != normalize_path(&dst_core) && !files_identical(core_src, &dst_core) {
             fs::copy(core_src, &dst_core)
                 .map_err(|e| format!("复制 Mihomo 内核失败: {e}"))?;
         }
@@ -578,6 +578,22 @@ mod win_service {
             }
         }
         Ok(())
+    }
+
+    fn files_identical(src: &Path, dst: &Path) -> bool {
+        let Ok(src_meta) = fs::metadata(src) else {
+            return false;
+        };
+        let Ok(dst_meta) = fs::metadata(dst) else {
+            return false;
+        };
+        if src_meta.len() != dst_meta.len() {
+            return false;
+        }
+        match (fs::read(src), fs::read(dst)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
     }
 
     fn uninstall_service() -> Result<(), String> {

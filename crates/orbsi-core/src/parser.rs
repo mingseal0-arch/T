@@ -361,6 +361,7 @@ pub fn build_runtime_config(
     ] {
         map.remove(key);
     }
+    sanitize_untrusted_providers(&mut map);
     if let Some(dns) = map.get_mut("dns").and_then(Value::as_mapping_mut) {
         dns.remove("listen");
     }
@@ -386,7 +387,7 @@ pub fn build_runtime_config(
     map.insert(Value::String("ipv6".into()), Value::Bool(opts.ipv6));
     map.insert(Value::String("log-level".into()), Value::String("warning".into()));
     map.insert(Value::String("unified-delay".into()), Value::Bool(true));
-    map.insert(Value::String("tcp-concurrent".into()), Value::Bool(true));
+    map.insert(Value::String("tcp-concurrent".into()), Value::Bool(false));
     map.insert(Value::String("keep-alive-idle".into()), Value::Number(15.into()));
     map.insert(
         Value::String("keep-alive-interval".into()),
@@ -550,9 +551,9 @@ fn build_tun_value(enable: bool, _ipv6: bool, strict_route: bool) -> Value {
         tun.insert("inet4-address".into(), Value::Sequence(vec!["198.18.0.1/30".into()]));
         if _ipv6 { tun.insert("inet6-address".into(), Value::Sequence(vec!["fdfe:dcba:9876::1/126".into()])); }
     }
-    // `mixed` stack uses Windows native `system` stack for TCP (high throughput, low RAM) and
-    // gVisor for UDP (reliable NAT/broadcast/QUIC handling, matching Clash Meta / FlClash).
-    tun.insert(Value::String("stack".into()), Value::String(if cfg!(target_os = "android") { "gvisor" } else { "mixed" }.into()));
+    // Use `gvisor` user-space TCP/UDP stack by default so Wintun never collides with third-party
+    // AV/firewall WFP or NDIS callout drivers (e.g. Kaspersky, AdGuard WFP) in Windows `NETIO`.
+    tun.insert(Value::String("stack".into()), Value::String("gvisor".into()));
     // Standard 1500 MTU prevents jumbo-frame PMTU blackholes on Wi-Fi, PPPoE, and Hyper-V NICs.
     tun.insert(Value::String("mtu".into()), Value::Number(1500.into()));
     tun.insert(Value::String("auto-route".into()), Value::Bool(!cfg!(any(target_os = "macos", target_os = "android"))));
@@ -769,18 +770,30 @@ fn harden_imported_dns(
                 Value::Sequence(resolve_direct_dns_values(direct_dns)),
             );
         }
+        let direct_ns_key = Value::String("direct-nameserver".into());
+        let missing_direct_ns = dns_map
+            .get(&direct_ns_key)
+            .and_then(|v| v.as_sequence())
+            .is_none_or(|s| s.is_empty());
+        if missing_direct_ns {
+            dns_map.insert(
+                direct_ns_key,
+                Value::Sequence(resolve_direct_dns_values(direct_dns)),
+            );
+        }
+        let respect_rules_key = Value::String("respect-rules".into());
+        dns_map
+            .entry(respect_rules_key)
+            .or_insert_with(|| Value::Bool(true));
         apply_direct_rule_dns_policy(dns_map, direct_rules, &resolve_direct_dns_values(direct_dns));
     }
 }
 
 fn resolve_direct_dns_values(direct_dns: &[String]) -> Vec<Value> {
     if direct_dns.is_empty() {
-        return vec![
-            Value::String("system".into()),
-            Value::String("quic://dns.alidns.com#DIRECT".into()),
-            Value::String("https://223.5.5.5/dns-query#DIRECT".into()),
-            Value::String("tls://1.12.12.12#DIRECT".into()),
-        ];
+        // Use pure OS system DNS without racing public DoH/DoT servers, which otherwise
+        // win the race against `system` and silently override the user's system resolver.
+        return vec![Value::String("system".into())];
     }
     direct_dns
         .iter()
@@ -1321,6 +1334,37 @@ fn rewrite_compound_geo_atoms(
         i += ch.len_utf8();
     }
     Some(out)
+}
+
+fn sanitize_untrusted_providers(map: &mut Mapping) {
+    for section in ["rule-providers", "proxy-providers"] {
+        let Some(Value::Mapping(providers)) = map.get_mut(Value::String(section.into())) else {
+            continue;
+        };
+        providers.retain(|_, v| {
+            let Some(pm) = v.as_mapping() else {
+                return false;
+            };
+            let kind = pm
+                .get(Value::String("type".into()))
+                .and_then(|t| t.as_str())
+                .unwrap_or("");
+            // Block `type: file` so remote subscriptions cannot probe arbitrary local files
+            // under the LocalSystem helper service.
+            !kind.eq_ignore_ascii_case("file")
+        });
+        for v in providers.values_mut() {
+            let Some(pm) = v.as_mapping_mut() else {
+                continue;
+            };
+            if let Some(p) = pm.get(Value::String("path".into())).and_then(|s| s.as_str()) {
+                let p_trim = p.trim();
+                if p_trim.contains("..") || p_trim.starts_with('/') || p_trim.starts_with('\\') || p_trim.contains(':') {
+                    pm.remove(Value::String("path".into()));
+                }
+            }
+        }
+    }
 }
 
 fn harden_rule_providers(map: &mut Mapping, primary_group: &str) {
@@ -2560,8 +2604,19 @@ dns: {enable: true, listen: 0.0.0.0:5053, nameserver: [127.0.0.1]}
             parsed["dns"]["nameserver"][0].as_str(),
             Some("https://dns.google/dns-query#节点选择")
         );
+        assert_eq!(
+            parsed["dns"]["direct-nameserver"]
+                .as_sequence()
+                .map(|s| s.len()),
+            Some(1)
+        );
+        assert_eq!(
+            parsed["dns"]["direct-nameserver"][0].as_str(),
+            Some("system")
+        );
+        assert_eq!(parsed["tcp-concurrent"].as_bool(), Some(false));
         assert_eq!(parsed["sniffer"]["enable"].as_bool(), Some(true));
-        assert_eq!(parsed["tun"]["stack"].as_str(), Some("mixed"));
+        assert_eq!(parsed["tun"]["stack"].as_str(), Some("gvisor"));
         assert_eq!(parsed["tun"]["mtu"].as_u64(), Some(1500));
         let excludes: Vec<&str> = parsed["tun"]["route-exclude-address"]
             .as_sequence()

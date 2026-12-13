@@ -1,0 +1,309 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Result of a vendor-agnostic Windows network environment conflict audit.
+#[derive(Debug, Clone, Default)]
+pub struct EnvironmentCheckReport {
+    pub warnings: Vec<String>,
+    pub third_party_filters: Vec<String>,
+    pub virtual_adapters: Vec<String>,
+    pub proxy_env_vars: Vec<String>,
+    pub pac_url: Option<String>,
+    pub min_physical_mtu: Option<u32>,
+    pub clock_warning: Option<String>,
+}
+
+impl EnvironmentCheckReport {
+    pub fn format_summary(&self) -> String {
+        let mut out = String::new();
+        out.push_str("=== 环境冲突体检 (通用检测) ===\n");
+        if let Some(ref cw) = self.clock_warning {
+            out.push_str(&format!("[警告] 系统时间异常: {cw}\n"));
+        }
+        if let Some(mtu) = self.min_physical_mtu {
+            out.push_str(&format!("物理网卡最小 MTU: {mtu}\n"));
+        }
+        if let Some(ref pac) = self.pac_url {
+            out.push_str(&format!("[警告] 检测到系统 PAC 自动代理脚本: {pac}\n"));
+        }
+        if !self.proxy_env_vars.is_empty() {
+            out.push_str(&format!(
+                "[警告] 检测到代理环境变量: {}\n",
+                self.proxy_env_vars.join(", ")
+            ));
+        }
+        if !self.virtual_adapters.is_empty() {
+            out.push_str(&format!(
+                "活跃虚拟网卡: {}\n",
+                self.virtual_adapters.join(" | ")
+            ));
+        }
+        if !self.third_party_filters.is_empty() {
+            out.push_str(&format!(
+                "第三方网络过滤驱动 (NDIS/WFP): {}\n",
+                self.third_party_filters.join(" | ")
+            ));
+        }
+        if self.warnings.is_empty() {
+            out.push_str("未发现明显环境冲突\n");
+        } else {
+            for w in &self.warnings {
+                out.push_str(&format!("- {w}\n"));
+            }
+        }
+        out
+    }
+}
+
+/// Runs a vendor-agnostic environment conflict check across proxy env vars, PAC scripts,
+/// active virtual adapters, third-party NDIS/WFP network filter drivers, MTU, and system clock.
+pub fn run_environment_conflict_check() -> EnvironmentCheckReport {
+    let mut report = EnvironmentCheckReport::default();
+
+    // 1. Check proxy environment variables (cross-platform)
+    for var in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                report.proxy_env_vars.push(format!("{var}={trimmed}"));
+            }
+        }
+    }
+    if !report.proxy_env_vars.is_empty() {
+        report.warnings.push(
+            "检测到代理环境变量，部分终端/开发工具可能绕过 TUN 或连向已失效端口".to_string(),
+        );
+    }
+
+    // 2. Check system clock sanity (TLS / REALITY / VMess fail when clock skew > ~60s)
+    if let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        // 2024-01-01T00:00:00Z = 1704067200
+        if dur.as_secs() < 1_704_067_200 {
+            let msg = "系统时间早于 2024 年，可能导致 TLS / REALITY / VMess 握手失败".to_string();
+            report.clock_warning = Some(msg.clone());
+            report.warnings.push(msg);
+        }
+    } else {
+        let msg = "系统时间早于 Unix 纪元，可能导致 TLS 握手失败".to_string();
+        report.clock_warning = Some(msg.clone());
+        report.warnings.push(msg);
+    }
+
+    #[cfg(windows)]
+    windows_checks(&mut report);
+
+    report
+}
+
+#[cfg(windows)]
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn utf16_slice_to_string(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len]).trim().to_string()
+}
+
+#[cfg(windows)]
+fn windows_checks(report: &mut EnvironmentCheckReport) {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+        HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
+    };
+
+    // A. Check AutoConfigURL (PAC) in Internet Settings
+    unsafe {
+        let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+        let val_name = to_wide("AutoConfigURL");
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) == 0 {
+            let mut buf = vec![0u16; 512];
+            let mut bsize = (buf.len() * 2) as u32;
+            let mut dtype: u32 = 0;
+            if RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut dtype,
+                buf.as_mut_ptr() as *mut u8,
+                &mut bsize,
+            ) == 0
+                && dtype == REG_SZ
+                && bsize >= 2
+            {
+                let pac = utf16_slice_to_string(&buf);
+                if !pac.is_empty() {
+                    report.pac_url = Some(pac);
+                    report
+                        .warnings
+                        .push("检测到系统 PAC 自动代理脚本，可能干扰纯 TUN 分流".to_string());
+                }
+            }
+            RegCloseKey(hkey);
+        }
+    }
+
+    // B. Inspect active virtual adapters & physical NIC MTU via GetIfTable2
+    unsafe {
+        let mut table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut table_ptr) == 0 && !table_ptr.is_null() {
+            let num = (*table_ptr).NumEntries as usize;
+            let rows = std::slice::from_raw_parts(
+                (*table_ptr).Table.as_ptr() as *const MIB_IF_ROW2,
+                num,
+            );
+            let mut other_tuns = 0usize;
+            for row in rows {
+                if row.OperStatus != IfOperStatusUp {
+                    continue;
+                }
+                let alias = utf16_slice_to_string(&row.Alias);
+                let desc = utf16_slice_to_string(&row.Description);
+                let lower = format!("{alias} {desc}").to_ascii_lowercase();
+                let is_virtual = lower.contains("wintun")
+                    || lower.contains("wireguard")
+                    || lower.contains("tap-windows")
+                    || lower.contains("openvpn")
+                    || lower.contains("tailscale")
+                    || lower.contains("zerotier")
+                    || lower.contains("clash")
+                    || lower.contains("mihomo")
+                    || lower.contains("sing-box")
+                    || lower.contains("hiddify")
+                    || lower.contains("v2ray");
+                if is_virtual {
+                    report
+                        .virtual_adapters
+                        .push(format!("{alias} ({desc}, MTU={})", row.Mtu));
+                    if !alias.eq_ignore_ascii_case("T") && !alias.eq_ignore_ascii_case("Orbsi") {
+                        other_tuns += 1;
+                    }
+                } else if row.PhysicalAddressLength > 0
+                    && !lower.contains("loopback")
+                    && !lower.contains("hyper-v")
+                    && !lower.contains("virtualbox")
+                    && !lower.contains("vmware")
+                    && row.Mtu > 0
+                {
+                    report.min_physical_mtu = Some(match report.min_physical_mtu {
+                        Some(cur) => cur.min(row.Mtu),
+                        None => row.Mtu,
+                    });
+                }
+            }
+            FreeMibTable(table_ptr as *const _);
+
+            if other_tuns > 0 {
+                report.warnings.push(format!(
+                    "检测到 {other_tuns} 个其他活跃虚拟网卡，可能与当前 TUN 发生路由表冲突"
+                ));
+            }
+            if let Some(mtu) = report.min_physical_mtu {
+                if mtu < 1460 {
+                    report.warnings.push(format!(
+                        "物理网卡 MTU 较小 ({mtu})，PPPoE/热点环境下若 TUN MTU 过大可能导致丢包卡死"
+                    ));
+                }
+            }
+        }
+    }
+
+    // C. Enumerate third-party NDIS/NetService filter drivers in Windows Registry
+    unsafe {
+        let net_svc_root =
+            to_wide(r"SYSTEM\CurrentControlSet\Control\Network\{4d36e974-e325-11ce-bfc1-08002be10318}");
+        let mut root_key: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            net_svc_root.as_ptr(),
+            0,
+            KEY_READ,
+            &mut root_key,
+        ) == 0
+        {
+            let mut idx: u32 = 0;
+            let desc_val = to_wide("Description");
+            loop {
+                let mut name_buf = [0u16; 128];
+                let mut name_len = name_buf.len() as u32;
+                let rc = RegEnumKeyExW(
+                    root_key,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                if rc != 0 {
+                    break;
+                }
+                idx += 1;
+                let sub_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                let mut sub_key: HKEY = std::ptr::null_mut();
+                let sub_wide = to_wide(&sub_name);
+                if RegOpenKeyExW(root_key, sub_wide.as_ptr(), 0, KEY_READ, &mut sub_key) == 0 {
+                    let mut dbuf = vec![0u16; 256];
+                    let mut dsize = (dbuf.len() * 2) as u32;
+                    let mut dtype: u32 = 0;
+                    if RegQueryValueExW(
+                        sub_key,
+                        desc_val.as_ptr(),
+                        std::ptr::null_mut(),
+                        &mut dtype,
+                        dbuf.as_mut_ptr() as *mut u8,
+                        &mut dsize,
+                    ) == 0
+                        && dtype == REG_SZ
+                        && dsize >= 2
+                    {
+                        let desc = utf16_slice_to_string(&dbuf);
+                        let lower = desc.to_ascii_lowercase();
+                        let is_inbox_ms = desc.is_empty()
+                            || lower.contains("qos packet scheduler")
+                            || lower.contains("wfp")
+                            || lower.contains("ndis")
+                            || lower.contains("microsoft")
+                            || lower.contains("bridge")
+                            || lower.contains("lldp");
+                        if !is_inbox_ms && !report.third_party_filters.contains(&desc) {
+                            report.third_party_filters.push(desc);
+                        }
+                    }
+                    RegCloseKey(sub_key);
+                }
+            }
+            RegCloseKey(root_key);
+        }
+    }
+    if !report.third_party_filters.is_empty() {
+        report.warnings.push(
+            "检测到第三方网络过滤驱动（杀软/防火墙/加速器等），若出现断流建议切换至兼容模式或将本程序加入排除项".to_string(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn environment_check_runs_and_formats_without_panicking() {
+        let rep = run_environment_conflict_check();
+        let text = rep.format_summary();
+        assert!(text.contains("环境冲突体检"));
+    }
+}

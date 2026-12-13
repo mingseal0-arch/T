@@ -61,6 +61,27 @@ jobs:
           Set-Content -LiteralPath "core/core-manifest.json" -Value $manifest -Encoding UTF8
           Write-Host "Fetched sing-box $($rel.tag_name) ($size bytes, sha256=$hash)"
 
+      - name: Sign binaries (if SIGNING_PFX_B64 secret is configured)
+        shell: pwsh
+        env:
+          SIGNING_PFX_B64: ${{ secrets.SIGNING_PFX_B64 }}
+          SIGNING_PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:SIGNING_PFX_B64)) {
+            Write-Host "SIGNING_PFX_B64 not set; skipping Authenticode binary signing"
+            exit 0
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "t-signing.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:SIGNING_PFX_B64.Trim()))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Select-Object -Last 1 -ExpandProperty FullName
+          if (-not $signtool) { throw "signtool.exe not found on runner" }
+          & $signtool sign /f $pfxPath /p $env:SIGNING_PFX_PASSWORD /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 `
+            "target/release/T.exe" `
+            "target/release/T-helper.exe" `
+            "core/sing-box.exe"
+          if ($LASTEXITCODE -ne 0) { throw "signtool failed for binaries" }
+
       - name: Package portable zip
         shell: pwsh
         run: |
@@ -86,9 +107,32 @@ jobs:
           }
           if (Test-Path $iscc) {
             $pkgDir = Join-Path $env:RUNNER_TEMP "T-Windows-x64"
-            & $iscc "/DAppVersion=0.2.2" "/DSourceDir=$pkgDir" "/DOutputDir=." "installer/T.iss"
+            & $iscc "/DAppVersion=0.3.0" "/DSourceDir=$pkgDir" "/DOutputDir=." "installer/T.iss"
           } else {
             Write-Host "Inno Setup not found, skipping installer build"
+          }
+
+      - name: Sign installer (if SIGNING_PFX_B64 secret is configured)
+        shell: pwsh
+        env:
+          SIGNING_PFX_B64: ${{ secrets.SIGNING_PFX_B64 }}
+          SIGNING_PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pfxPath = Join-Path $env:RUNNER_TEMP "t-signing.pfx"
+          try {
+            if ([string]::IsNullOrWhiteSpace($env:SIGNING_PFX_B64)) {
+              Write-Host "SIGNING_PFX_B64 not set; skipping installer signing"
+              exit 0
+            }
+            $setup = Get-ChildItem -Filter "T-*-x64-setup.exe" | Select-Object -First 1
+            if (-not $setup) { exit 0 }
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Select-Object -Last 1 -ExpandProperty FullName
+            if (-not $signtool) { throw "signtool.exe not found on runner" }
+            & $signtool sign /f $pfxPath /p $env:SIGNING_PFX_PASSWORD /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 $setup.FullName
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for installer" }
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
           }
 
       - name: Upload portable zip and installer artifacts
@@ -105,8 +149,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = "v0.2.2"
-          $notes = "T Windows x64 便携压缩包与安装器（内含 T.exe、T-helper.exe 与最新稳定版 sing-box 内核）"
+          $tag = "v0.3.0"
+          $notes = "T v0.3.0 Windows x64（纯 sing-box 内核 + gVisor TUN + Fake-IP + .srs 分流 + 原生 WFP 动态断流保护 + Named Pipe 提权 + DPAPI 加密 + 通用环境体检）"
           $files = @("T-Windows-x64.zip")
           $setup = Get-ChildItem -Filter "T-*-x64-setup.exe" | Select-Object -First 1
           if ($setup) { $files += $setup.Name }

@@ -18,15 +18,16 @@
 
 ## 下载使用
 
-前往 [Releases](https://github.com/mingseal0-arch/T/releases) 页面下载最新的 **`T-Windows-x64.zip`** 或 **`T-0.2.2-x64-setup.exe`**。
+前往 [Releases](https://github.com/mingseal0-arch/T/releases) 页面下载最新的 **`T-Windows-x64.zip`** 或 **`T-0.3.0-x64-setup.exe`**。
 
-## GitHub Actions 自动构建与 Release
+## GitHub Actions 自动构建与签名
 
 工作流 [build-windows.yml](.github/workflows/build-windows.yml) 会在每次推送到仓库时自动执行：
 1. 生成最新 `T` 图标资源；
-2. 运行核心单元测试；
+2. 运行核心与 Helper 单元测试；
 3. 编译 `T.exe` 与 `T-helper.exe` 并拉取最新稳定版 `sing-box` 内核；
-4. 打包为 `T-Windows-x64.zip` 与 `T-0.2.2-x64-setup.exe`，上传至 Actions 产物并自动更新 **GitHub Release**。
+4. 若仓库配置了 `SIGNING_PFX_B64` 与 `SIGNING_PFX_PASSWORD` Secrets，自动执行 Authenticode SHA-256 代码签名；
+5. 打包为 `T-Windows-x64.zip` 与 `T-0.3.0-x64-setup.exe`，上传至 Actions 产物并发布 **GitHub Release**。
 
 ## 开源协议与致谢
 

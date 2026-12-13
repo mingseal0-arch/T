@@ -45,6 +45,8 @@ pub struct RuntimeConfigOptions {
     pub dns_strategy: DnsStrategy,
     /// Concurrent TCP dialing (off by default).
     pub tcp_concurrent: bool,
+    /// Optional local mixed (HTTP/SOCKS5) inbound on `127.0.0.1:7897`.
+    pub enable_local_proxy: bool,
 }
 
 #[derive(Debug, Clone)]

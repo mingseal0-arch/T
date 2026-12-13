@@ -33,32 +33,6 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --locked --workspace
 
-      - name: Fetch latest Mihomo core
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest" -Headers @{ "User-Agent" = "T-CI" }
-          $asset = $rel.assets | Where-Object { $_.name -like "mihomo-windows-amd64-compatible-*.zip" } | Select-Object -First 1
-          if (-not $asset) { throw "No mihomo-windows-amd64-compatible zip asset found in latest release" }
-          $zipPath = Join-Path $env:RUNNER_TEMP $asset.name
-          $extractDir = Join-Path $env:RUNNER_TEMP "mihomo-extract"
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath
-          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
-          Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
-          $exe = Get-ChildItem -Path $extractDir -Filter "*.exe" | Select-Object -First 1
-          if (-not $exe) { throw "No .exe found inside downloaded Mihomo archive" }
-          Copy-Item -LiteralPath $exe.FullName -Destination "core/mihomo.exe" -Force
-          $hash = (Get-FileHash -LiteralPath "core/mihomo.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          $size = (Get-Item -LiteralPath "core/mihomo.exe").Length
-          $manifest = @{
-            asset_name = $asset.name
-            sha256     = $hash
-            version    = $rel.tag_name
-            size       = $size
-          } | ConvertTo-Json
-          Set-Content -LiteralPath "core/core-manifest.json" -Value $manifest -Encoding UTF8
-          Write-Host "Fetched Mihomo $($rel.tag_name) ($size bytes, sha256=$hash)"
-
       - name: Fetch latest sing-box core
         shell: pwsh
         run: |
@@ -74,7 +48,16 @@ jobs:
           $exe = Get-ChildItem -Path $extractDir -Recurse -Filter "sing-box.exe" | Select-Object -First 1
           if (-not $exe) { throw "No sing-box.exe found inside downloaded sing-box archive" }
           Copy-Item -LiteralPath $exe.FullName -Destination "core/sing-box.exe" -Force
-          Write-Host "Fetched sing-box $($rel.tag_name) ($((Get-Item 'core/sing-box.exe').Length) bytes)"
+          $hash = (Get-FileHash -LiteralPath "core/sing-box.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $size = (Get-Item -LiteralPath "core/sing-box.exe").Length
+          $manifest = @{
+            asset_name = $asset.name
+            sha256     = $hash
+            version    = $rel.tag_name
+            size       = $size
+          } | ConvertTo-Json
+          Set-Content -LiteralPath "core/core-manifest.json" -Value $manifest -Encoding UTF8
+          Write-Host "Fetched sing-box $($rel.tag_name) ($size bytes, sha256=$hash)"
 
       - name: Package portable zip
         shell: pwsh
@@ -85,10 +68,7 @@ jobs:
           New-Item -ItemType Directory -Path (Join-Path $pkgDir "core") -Force | Out-Null
           Copy-Item -LiteralPath "target/release/T.exe" -Destination $pkgDir -Force
           Copy-Item -LiteralPath "target/release/T-helper.exe" -Destination $pkgDir -Force
-          Copy-Item -LiteralPath "core/mihomo.exe" -Destination (Join-Path $pkgDir "core/mihomo.exe") -Force
-          if (Test-Path "core/sing-box.exe") {
-            Copy-Item -LiteralPath "core/sing-box.exe" -Destination (Join-Path $pkgDir "core/sing-box.exe") -Force
-          }
+          Copy-Item -LiteralPath "core/sing-box.exe" -Destination (Join-Path $pkgDir "core/sing-box.exe") -Force
           Copy-Item -LiteralPath "core/core-manifest.json" -Destination (Join-Path $pkgDir "core/core-manifest.json") -Force
           if (Test-Path "T-Windows-x64.zip") { Remove-Item -Force "T-Windows-x64.zip" }
           Compress-Archive -Path "$pkgDir\*" -DestinationPath "T-Windows-x64.zip" -Force
@@ -106,7 +86,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $tag = "v0.2.2"
-          $notes = "T Windows x64 便携压缩包（内含 T.exe、T-helper.exe 与最新稳定版 Mihomo 内核）"
+          $notes = "T Windows x64 便携压缩包（内含 T.exe、T-helper.exe 与最新稳定版 sing-box 内核）"
           $exists = $true
           try {
             gh release view $tag *> $null

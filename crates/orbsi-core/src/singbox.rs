@@ -73,7 +73,7 @@ pub fn build_singbox_runtime_config(
         crate::config::TunStackMode::GVisor => 9000,
         _ => 1500,
     };
-    let inbounds = if opts.tun_enable {
+    let mut inbounds = if opts.tun_enable {
         vec![json!({
             "type": "tun",
             "tag": "tun-in",
@@ -109,6 +109,14 @@ pub fn build_singbox_runtime_config(
     } else {
         vec![]
     };
+    if opts.enable_local_proxy {
+        inbounds.push(json!({
+            "type": "mixed",
+            "tag": "mixed-in",
+            "listen": "127.0.0.1",
+            "listen_port": 7897
+        }));
+    }
 
     let direct_dns_addr = opts
         .direct_dns

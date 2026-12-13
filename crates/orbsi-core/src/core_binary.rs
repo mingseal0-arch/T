@@ -42,22 +42,22 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(hex)
 }
 
-/// Searches standard locations for `mihomo.exe` and validates against `core-manifest.json` if present.
+/// Searches standard locations for `sing-box.exe` and validates against `core-manifest.json` if present.
 /// `paths.core_dir` is checked first so in-app kernel updates take precedence over any bundled fallback.
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
 pub fn locate_and_verify_core(paths: &AppPaths) -> Result<LocatedCore, String> {
-    let mut candidates = vec![paths.core_dir.join("mihomo.exe")];
+    let mut candidates = vec![paths.core_dir.join("sing-box.exe")];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("core").join("mihomo.exe"));
-            candidates.push(dir.join("mihomo.exe"));
+            candidates.push(dir.join("core").join("sing-box.exe"));
+            candidates.push(dir.join("sing-box.exe"));
             if let Some(parent) = dir.parent().and_then(|p| p.parent()) {
-                candidates.push(parent.join("core").join("mihomo.exe"));
+                candidates.push(parent.join("core").join("sing-box.exe"));
             }
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("core").join("mihomo.exe"));
+        candidates.push(cwd.join("core").join("sing-box.exe"));
     }
 
     for candidate in candidates {
@@ -68,7 +68,7 @@ pub fn locate_and_verify_core(paths: &AppPaths) -> Result<LocatedCore, String> {
         let manifest_path = candidate
             .parent()
             .map(|p| p.join("core-manifest.json"));
-        let mut version = "v1.19.34".to_string();
+        let mut version = "sing-box".to_string();
         if let Some(mp) = manifest_path.filter(|p| p.is_file()) {
             let raw = std::fs::read_to_string(&mp)
                 .map_err(|e| format!("读取内核校验清单失败: {e}"))?;
@@ -76,7 +76,7 @@ pub fn locate_and_verify_core(paths: &AppPaths) -> Result<LocatedCore, String> {
                 .map_err(|e| format!("内核校验清单格式无效: {e}"))?;
             if !manifest.sha256.eq_ignore_ascii_case(&actual_sha) {
                 return Err(format!(
-                    "Mihomo 内核校验失败（SHA-256 不匹配）：期望 {}，实际 {}",
+                    "sing-box 内核校验失败（SHA-256 不匹配）：期望 {}，实际 {}",
                     manifest.sha256, actual_sha
                 ));
             }
@@ -89,46 +89,16 @@ pub fn locate_and_verify_core(paths: &AppPaths) -> Result<LocatedCore, String> {
         });
     }
 
-    Err("未找到 Mihomo 内核 (core/mihomo.exe)，请确认安装包完整".to_string())
+    Err("未找到 sing-box 内核 (core/sing-box.exe)，请确认安装包完整".to_string())
 }
 
-/// Locates and verifies the requested proxy core engine (`Mihomo` or `SingBox`).
+/// Locates and verifies the proxy core (`sing-box.exe`).
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
 pub fn locate_and_verify_core_for(
     paths: &AppPaths,
-    engine: crate::config::CoreEngine,
+    _engine: crate::config::CoreEngine,
 ) -> Result<LocatedCore, String> {
-    match engine {
-        crate::config::CoreEngine::Mihomo => locate_and_verify_core(paths),
-        crate::config::CoreEngine::SingBox => {
-            let mut candidates = vec![paths.core_dir.join("sing-box.exe")];
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(dir) = exe.parent() {
-                    candidates.push(dir.join("core").join("sing-box.exe"));
-                    candidates.push(dir.join("sing-box.exe"));
-                    if let Some(parent) = dir.parent().and_then(|p| p.parent()) {
-                        candidates.push(parent.join("core").join("sing-box.exe"));
-                    }
-                }
-            }
-            if let Ok(cwd) = std::env::current_dir() {
-                candidates.push(cwd.join("core").join("sing-box.exe"));
-            }
-
-            for candidate in candidates {
-                if !candidate.is_file() {
-                    continue;
-                }
-                let actual_sha = sha256_file(&candidate)?;
-                return Ok(LocatedCore {
-                    path: candidate,
-                    version: "sing-box".to_string(),
-                    sha256: actual_sha,
-                });
-            }
-            Err("未找到 sing-box 内核 (core/sing-box.exe)，请确认安装包完整或切换回 Mihomo 内核".to_string())
-        }
-    }
+    locate_and_verify_core(paths)
 }
 
 #[cfg(any(target_os = "macos", target_os = "android"))]
@@ -227,25 +197,25 @@ pub async fn check_latest_mihomo(paths: &AppPaths) -> Result<CoreUpdateInfo, Str
         .build()
         .map_err(|e| format!("创建网络客户端失败: {e}"))?;
     let resp = client
-        .get("https://api.github.com/repos/MetaCubeX/mihomo/releases/latest")
+        .get("https://api.github.com/repos/SagerNet/sing-box/releases/latest")
         .send()
         .await
-        .map_err(|e| format!("检查 Mihomo 最新版本失败: {e}"))?;
+        .map_err(|e| format!("检查 sing-box 最新版本失败: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("GitHub API 返回异常状态: {}", resp.status()));
     }
     let rel: GithubReleaseResp = resp
         .json()
         .await
-        .map_err(|e| format!("解析 Mihomo 版本信息失败: {e}"))?;
+        .map_err(|e| format!("解析 sing-box 版本信息失败: {e}"))?;
     let asset = rel
         .assets
         .into_iter()
         .find(|a| {
-            a.name.starts_with("mihomo-windows-amd64-compatible-")
-                && a.name.ends_with(".zip")
+            a.name.starts_with("sing-box-")
+                && a.name.ends_with("-windows-amd64.zip")
         })
-        .ok_or_else(|| "未在最新 Release 中找到 Windows x64 兼容版内核包".to_string())?;
+        .ok_or_else(|| "未在最新 Release 中找到 Windows x64 sing-box 内核包".to_string())?;
     let has_update = !current_version.eq_ignore_ascii_case(rel.tag_name.trim());
     Ok(CoreUpdateInfo {
         current_version,
@@ -317,27 +287,14 @@ pub async fn download_and_install_mihomo(
             }
         }
 
-        let mut exe_found: Option<PathBuf> = None;
-        if let Ok(entries) = std::fs::read_dir(&extract_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-                {
-                    exe_found = Some(p);
-                    break;
-                }
-            }
-        }
-        let exe_src = exe_found.ok_or_else(|| "压缩包内未找到可执行文件".to_string())?;
+        let exe_src = find_exe_recursive(&extract_dir)
+            .ok_or_else(|| "压缩包内未找到 sing-box.exe".to_string())?;
         let new_bytes = std::fs::read(&exe_src)
             .map_err(|e| format!("读取新内核文件失败: {e}"))?;
         let new_sha = sha256_bytes(&new_bytes);
         let new_size = new_bytes.len() as u64;
-        let mihomo_dst = core_dir.join("mihomo.exe");
-        write_atomic(&mihomo_dst, &new_bytes)?;
+        let sb_dst = core_dir.join("sing-box.exe");
+        write_atomic(&sb_dst, &new_bytes)?;
 
         let manifest = CoreManifest {
             version: latest_version.clone(),
@@ -355,6 +312,27 @@ pub async fn download_and_install_mihomo(
     })
     .await
     .map_err(|e| format!("内核更新任务异常: {e}"))?
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
+fn find_exe_recursive(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        {
+            return Some(p);
+        }
+        if p.is_dir() {
+            if let Some(found) = find_exe_recursive(&p) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(any(target_os = "macos", target_os = "android"))]

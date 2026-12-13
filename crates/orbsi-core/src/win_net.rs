@@ -521,6 +521,52 @@ pub fn emergency_network_reset() -> Vec<String> {
     actions
 }
 
+/// Computes a lightweight fingerprint of currently UP physical network interfaces so the app
+/// can detect Wi-Fi / Ethernet / hotspot switches or wake-from-sleep and flush stale DNS caches.
+#[cfg(windows)]
+pub fn current_network_fingerprint() -> u64 {
+    use std::hash::{Hash, Hasher};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    unsafe {
+        let mut table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut table_ptr) == 0 && !table_ptr.is_null() {
+            let num = (*table_ptr).NumEntries as usize;
+            let rows = std::slice::from_raw_parts(
+                (*table_ptr).Table.as_ptr() as *const MIB_IF_ROW2,
+                num,
+            );
+            for row in rows {
+                if row.OperStatus != IfOperStatusUp || row.PhysicalAddressLength == 0 {
+                    continue;
+                }
+                let len = row
+                    .Alias
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(row.Alias.len());
+                let alias = String::from_utf16_lossy(&row.Alias[..len]);
+                if alias.eq_ignore_ascii_case("T") || alias.eq_ignore_ascii_case("Orbsi") {
+                    continue;
+                }
+                alias.hash(&mut hasher);
+                row.Mtu.hash(&mut hasher);
+            }
+            FreeMibTable(table_ptr as *const _);
+        }
+    }
+    hasher.finish()
+}
+
+#[cfg(not(windows))]
+pub fn current_network_fingerprint() -> u64 {
+    0
+}
+
 #[cfg(windows)]
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

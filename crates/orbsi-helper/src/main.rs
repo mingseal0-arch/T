@@ -566,7 +566,7 @@ mod win_service {
 
         let self_exe = std::env::current_exe().map_err(|e| format!("定位当前程序失败: {e}"))?;
         let dst_helper = install_dir.join("T-helper.exe");
-        let dst_core = install_dir.join("mihomo.exe");
+        let dst_core = install_dir.join("sing-box.exe");
 
         if normalize_path(&self_exe) != normalize_path(&dst_helper) && !files_identical(&self_exe, &dst_helper) {
             fs::copy(&self_exe, &dst_helper)
@@ -574,14 +574,7 @@ mod win_service {
         }
         if normalize_path(core_src) != normalize_path(&dst_core) && !files_identical(core_src, &dst_core) {
             fs::copy(core_src, &dst_core)
-                .map_err(|e| format!("复制 Mihomo 内核失败: {e}"))?;
-        }
-        if let Some(src_dir) = core_src.parent() {
-            let src_sb = src_dir.join("sing-box.exe");
-            let dst_sb = install_dir.join("sing-box.exe");
-            if src_sb.is_file() && !files_identical(&src_sb, &dst_sb) {
-                let _ = fs::copy(&src_sb, &dst_sb);
-            }
+                .map_err(|e| format!("复制 sing-box 内核失败: {e}"))?;
         }
 
         let bin_cmd = format!(
@@ -899,7 +892,7 @@ mod win_service {
     }
 
     fn default_installed_core_path() -> PathBuf {
-        install_root_dir().join("mihomo.exe")
+        install_root_dir().join("sing-box.exe")
     }
 
     fn normalize_path(p: &Path) -> String {

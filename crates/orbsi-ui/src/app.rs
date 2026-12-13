@@ -238,7 +238,7 @@ pub enum Message {
     ReleaseKillSwitch,
     ToggleCompactNodes,
     ApplyScenePreset(ScenePreset),
-    ToggleCoreEngine,
+    ToggleLocalProxy,
     CycleTunStack,
     ToggleDnsStrategy,
     ToggleTcpConcurrent,
@@ -437,10 +437,13 @@ pub struct OrbsiApp {
     pub(super) disclaimer_preview_open: bool,
     pub(super) tutorial_step: Option<u8>,
     traffic_miss_count: u32,
+    last_net_fingerprint: u64,
 }
 
 impl OrbsiApp {
     pub fn boot(tx: UnboundedSender<Message>) -> Result<Self, String> {
+        // Clear any orphaned Kill Switch firewall rule from a previous unclean exit.
+        let _ = orbsi_core::win_net::set_kill_switch_firewall(false);
         let paths = AppPaths::default_app()?;
         let core_ver_display = current_core_version(&paths);
         #[cfg(target_os = "android")]
@@ -538,6 +541,7 @@ impl OrbsiApp {
             disclaimer_preview_open: false,
             tutorial_step,
             traffic_miss_count: 0,
+            last_net_fingerprint: orbsi_core::win_net::current_network_fingerprint(),
 
             paths,
             engine: engine.clone(),
@@ -1713,17 +1717,17 @@ impl OrbsiApp {
                 self.save_settings_quiet();
                 self.toggle_and_reconnect(|_| {});
             }
-            Message::ToggleCoreEngine => {
-                self.settings.core_engine = match self.settings.core_engine {
-                    orbsi_core::config::CoreEngine::Mihomo => orbsi_core::config::CoreEngine::SingBox,
-                    orbsi_core::config::CoreEngine::SingBox => orbsi_core::config::CoreEngine::Mihomo,
-                };
+            Message::ToggleLocalProxy => {
+                self.settings.enable_local_proxy = !self.settings.enable_local_proxy;
                 self.save_settings_quiet();
-                let label = match self.settings.core_engine {
-                    orbsi_core::config::CoreEngine::Mihomo => "Mihomo",
-                    orbsi_core::config::CoreEngine::SingBox => "sing-box",
-                };
-                self.banner_msg = Some((false, format!("代理内核已切换为 {label}")));
+                self.banner_msg = Some((
+                    false,
+                    if self.settings.enable_local_proxy {
+                        "已开启本地混合代理端口 127.0.0.1:7897".to_string()
+                    } else {
+                        "已关闭本地混合代理端口".to_string()
+                    },
+                ));
                 self.toggle_and_reconnect(|_| {});
             }
             Message::CycleTunStack => {
@@ -2238,6 +2242,13 @@ impl OrbsiApp {
                 }
                 let lost = missed_health_check(&mut self.traffic_miss_count, alive || maybe_sample.is_some());
                 if let Some(sample) = maybe_sample {
+                    let net_fp = orbsi_core::win_net::current_network_fingerprint();
+                    if net_fp != 0 && self.last_net_fingerprint != 0 && net_fp != self.last_net_fingerprint {
+                        self.last_net_fingerprint = net_fp;
+                        orbsi_core::win_net::flush_windows_dns_cache();
+                    } else if self.last_net_fingerprint == 0 {
+                        self.last_net_fingerprint = net_fp;
+                    }
                     self.speed_down_bps = sample.down_bytes_per_sec;
                     self.speed_up_bps = sample.up_bytes_per_sec;
                     self.total_down_bytes = self

@@ -396,8 +396,10 @@ impl ProxyEngine {
             tun_stack: settings.tun_stack,
             dns_strategy: settings.dns_strategy,
             tcp_concurrent: settings.tcp_concurrent,
+            enable_local_proxy: settings.enable_local_proxy,
         };
-        let is_singbox = settings.core_engine == crate::config::CoreEngine::SingBox;
+        let is_singbox = cfg!(not(any(target_os = "macos", target_os = "android")))
+            || settings.core_engine == crate::config::CoreEngine::SingBox;
         let (built_mihomo, config_payload, primary_group, nodes) = if is_singbox {
             let sb = crate::singbox::build_singbox_runtime_config(raw_profile_yaml, &rt_opts)?;
             (None, sb.json, sb.primary_group, sb.nodes)
@@ -778,6 +780,7 @@ impl ProxyEngine {
             tun_stack: settings.tun_stack,
             dns_strategy: settings.dns_strategy,
             tcp_concurrent: settings.tcp_concurrent,
+            enable_local_proxy: settings.enable_local_proxy,
         })?;
         let url = format!("http://{}/configs?force=false", session.controller_addr);
         if !self.operation_is_current(operation) { return Err("连接已更换".into()); }
@@ -1054,10 +1057,10 @@ impl ProxyEngine {
         let home = tempfile::Builder::new().prefix("probe-").tempdir_in(&self.paths.runtime_dir)
             .map_err(|e| format!("创建测速目录失败: {e}"))?;
         let probe_dir = home.path();
-        let cfg_path = probe_dir.join("config.yaml");
+        let cfg_path = probe_dir.join("config.json");
         let log_path = probe_dir.join("probe.log");
 
-        let built = build_runtime_config(
+        let built = crate::singbox::build_singbox_runtime_config(
             raw_profile_yaml,
             &RuntimeConfigOptions {
                 controller_addr: addr.clone(),
@@ -1071,7 +1074,7 @@ impl ProxyEngine {
                 ..Default::default()
             },
         )?;
-        fs::write(&cfg_path, built.yaml.as_bytes()).map_err(|e| format!("写入测速配置失败: {e}"))?;
+        fs::write(&cfg_path, built.json.as_bytes()).map_err(|e| format!("写入测速配置失败: {e}"))?;
 
         let log_guard = create_session_log(&log_path)?;
         let (child, _job) = spawn_mihomo_direct(&core.path, probe_dir, &cfg_path, &log_path, #[cfg(target_os = "android")] None)?;
@@ -1661,24 +1664,20 @@ pub fn validate_provider_nodes(paths: &AppPaths, raw: &str) -> Result<(), String
     let core = locate_and_verify_core(paths)?;
     let dir = tempfile::Builder::new().prefix("nodes-").tempdir_in(&paths.runtime_dir)
         .map_err(|_| "创建节点校验目录失败")?;
-    let built = build_runtime_config(raw, &RuntimeConfigOptions {
+    let built = crate::singbox::build_singbox_runtime_config(raw, &RuntimeConfigOptions {
         controller_addr: "127.0.0.1:0".into(), controller_secret: String::new(),
         mode: ProxyMode::Rule, override_dns: false, ipv6: false, tun_enable: false,
         selected_node: None, global_rules_yaml: None, ..Default::default()
     })?;
-    let mut doc: serde_yaml_ng::Mapping = serde_yaml_ng::from_str(&built.yaml)
-        .map_err(|_| "无法解析节点集合")?;
-    doc.retain(|key, _| matches!(key.as_str(), Some("proxies" | "proxy-groups" | "rules")));
-    let yaml = serde_yaml_ng::to_string(&doc).map_err(|_| "无法生成校验配置")?;
-    let config = dir.path().join("config.yaml");
-    fs::write(&config, yaml).map_err(|_| "无法写入校验配置")?;
+    let config = dir.path().join("config.json");
+    fs::write(&config, built.json.as_bytes()).map_err(|_| "无法写入校验配置")?;
     let mut cmd = Command::new(core.path);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    let status = cmd.arg("-t").arg("-d").arg(dir.path()).arg("-f").arg(config)
+    let status = cmd.arg("check").arg("-c").arg(&config).arg("-D").arg(dir.path())
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .status().map_err(|_| "无法启动节点校验")?;
     if !status.success() { return Err("节点或策略组配置无效，未覆盖原配置".into()); }

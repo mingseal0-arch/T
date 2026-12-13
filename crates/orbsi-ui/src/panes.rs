@@ -9,7 +9,7 @@ use crate::{
 };
 use nsh_base::button;
 use nsh_core::prelude::*;
-use orbsi_core::config::{AppSettings, CoreEngine, ProfileSource, ProxyMode, ThemeMode};
+use orbsi_core::config::{AppSettings, ProfileSource, ProxyMode, ThemeMode};
 
 #[cfg(windows)]
 use orbsi_core::win_net::{HelperServiceState, is_process_elevated};
@@ -1348,7 +1348,6 @@ pub fn settings(s: Style) -> AnyElement {
     let proxy_dns = ui.observe(|a| a.settings.proxy_dns.clone());
     let tun_stack = ui.observe(|a| a.settings.tun_stack);
     let dns_strategy = ui.observe(|a| a.settings.dns_strategy);
-    let core_engine = ui.observe(|a| a.settings.core_engine);
     #[cfg(not(target_os = "android"))]
     let pref = ui.observe(|a| a.settings.ui_scale_percent);
     #[cfg(windows)]
@@ -1773,6 +1772,14 @@ pub fn settings(s: Style) -> AnyElement {
             |a| a.launch_on_startup,
             Message::ToggleLaunchOnStartup,
         )))
+        .child(toggle(
+            s,
+            "本地混合端口 (127.0.0.1:7897)",
+            "",
+            (I::PlugsConnectedDuotone, I::PlugsConnectedFill),
+            |a| a.enable_local_proxy,
+            Message::ToggleLocalProxy,
+        ))
         .child(
             s.card()
                 .h(s.p(40.))
@@ -1781,31 +1788,7 @@ pub fn settings(s: Style) -> AnyElement {
                 .items_center()
                 .gap(s.p(8.))
                 .child(s.image(I::ArrowsClockwiseDuotone, 16., p.accent))
-                .child(s.text("代理内核引擎", 13., p.text_primary, true).flex_1())
-                .child(dynamic(move || {
-                    let label = match core_engine.get() {
-                        CoreEngine::Mihomo => "Mihomo",
-                        CoreEngine::SingBox => "sing-box",
-                    };
-                    chip(
-                        s,
-                        label,
-                        Some(I::ArrowsClockwiseDuotone),
-                        Message::ToggleCoreEngine,
-                        false,
-                        true,
-                    )
-                })),
-        )
-        .child(
-            s.card()
-                .h(s.p(40.))
-                .px(s.p(10.))
-                .flex_row()
-                .items_center()
-                .gap(s.p(8.))
-                .child(s.image(I::ArrowsClockwiseDuotone, 16., p.accent))
-                .child(s.text("Mihomo 内核", 13., p.text_primary, true))
+                .child(s.text("sing-box 内核", 13., p.text_primary, true))
                 .child(dynamic(move || {
                     let (ver, busy, upd) = core_info.get();
                     let msg = if busy {

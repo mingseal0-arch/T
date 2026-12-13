@@ -127,8 +127,8 @@ impl DnsStrategy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CoreEngine {
-    #[default]
     Mihomo,
+    #[default]
     SingBox,
 }
 
@@ -227,9 +227,12 @@ pub struct AppSettings {
     /// Concurrent TCP dialing (off by default to avoid triggering AV port-scan heuristics).
     #[serde(default)]
     pub tcp_concurrent: bool,
-    /// Selected proxy core engine (`mihomo` default, or `sing_box` when bundled/installed).
+    /// Selected proxy core engine (`sing_box`).
     #[serde(default)]
     pub core_engine: CoreEngine,
+    /// Optional local mixed (HTTP/SOCKS5) inbound on `127.0.0.1:7897` for WSL2/Docker/CLI tools.
+    #[serde(default)]
+    pub enable_local_proxy: bool,
 }
 
 impl AppSettings {
@@ -280,7 +283,8 @@ impl Default for AppSettings {
             tun_stack: TunStackMode::GVisor,
             dns_strategy: DnsStrategy::RedirHost,
             tcp_concurrent: false,
-            core_engine: CoreEngine::Mihomo,
+            core_engine: CoreEngine::SingBox,
+            enable_local_proxy: false,
         }
     }
 }

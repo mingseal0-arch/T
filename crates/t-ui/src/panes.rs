@@ -1,5 +1,5 @@
 use crate::{
-    app::{ActivePane, ConnSort, DnsKind, Message, ScenePreset, SettingsModal},
+    app::{ActivePane, ConnSort, DnsKind, Message, SettingsModal},
     controls::{Style, layer, spacer},
     desktop::Ui,
     format::{format_bytes, format_delay, subscription_expiry, subscription_quota, truncate_visual},
@@ -1606,41 +1606,6 @@ pub fn settings(s: Style) -> AnyElement {
         .pb(s.p(12.))
         .gap(s.p(6.))
         .child(banner(s, false))
-        .child(section_label("场景预设"))
-        .child(
-            s.card()
-                .h(s.p(40.))
-                .px(s.p(10.))
-                .flex_row()
-                .items_center()
-                .gap(s.p(6.))
-                .child(s.image(I::SlidersHorizontalDuotone, 16., p.accent))
-                .child(s.text("一键预设", 13., p.text_primary, true).flex_1())
-                .child(chip(
-                    s,
-                    "极速日常",
-                    None,
-                    Message::ApplyScenePreset(ScenePreset::Speed),
-                    false,
-                    true,
-                ))
-                .child(chip(
-                    s,
-                    "强隐私",
-                    None,
-                    Message::ApplyScenePreset(ScenePreset::Privacy),
-                    false,
-                    true,
-                ))
-                .child(chip(
-                    s,
-                    "兼容避坑",
-                    None,
-                    Message::ApplyScenePreset(ScenePreset::Compat),
-                    false,
-                    true,
-                )),
-        )
         .child(section_label("分流与规则"))
         .child(toggle(
             s,

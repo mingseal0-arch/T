@@ -120,13 +120,6 @@ pub(super) enum ConnState {
 #[cfg(target_os = "android")]
 type PickedYaml = Option<(String, Result<String, String>)>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScenePreset {
-    Speed,
-    Privacy,
-    Compat,
-}
-
 #[derive(Debug, Clone)]
 pub enum Message {
     Navigate(ActivePane),
@@ -238,7 +231,6 @@ pub enum Message {
     ReleaseKillSwitch,
     KillSwitchReleased(Result<(), String>),
     ToggleCompactNodes,
-    ApplyScenePreset(ScenePreset),
     ToggleLocalProxy,
     ToggleMux,
     ToggleTlsFragment,
@@ -1759,65 +1751,6 @@ impl TApp {
             Message::ToggleCompactNodes => {
                 self.settings.compact_nodes = !self.settings.compact_nodes;
                 self.save_settings_quiet();
-            }
-            Message::ApplyScenePreset(preset) => {
-                match preset {
-                    ScenePreset::Speed => {
-                        self.settings.tun_stack = t_core::config::TunStackMode::Mixed;
-                        self.settings.dns_strategy = t_core::config::DnsStrategy::FakeIp;
-                        self.settings.override_dns = true;
-                        self.settings.use_global_rules = true;
-                        self.settings.ipv6 = false;
-                        self.settings.enable_mux = false;
-                        self.settings.enable_tls_fragment = false;
-                        self.settings.tcp_concurrent = true;
-                        self.settings.anti_webrtc = true;
-                        self.settings.anti_dns_leak = false;
-                        self.settings.anti_ip_leak = false;
-                        self.settings.kill_switch = false;
-                        self.banner_msg = Some((false, "已应用「极速日常」预设（Fake-IP + Mixed 混合栈 + TFO）".to_string()));
-                    }
-                    ScenePreset::Privacy => {
-                        self.settings.tun_stack = t_core::config::TunStackMode::GVisor;
-                        self.settings.dns_strategy = t_core::config::DnsStrategy::FakeIp;
-                        self.settings.override_dns = true;
-                        self.settings.use_global_rules = true;
-                        self.settings.ipv6 = false;
-                        self.settings.enable_local_proxy = false;
-                        self.settings.enable_mux = false;
-                        self.settings.enable_tls_fragment = false;
-                        self.settings.tcp_concurrent = false;
-                        self.settings.anti_webrtc = true;
-                        self.settings.anti_dns_leak = true;
-                        self.settings.anti_ip_leak = true;
-                        self.settings.kill_switch = true;
-                        self.banner_msg = Some((false, "已应用「强隐私安全」预设（全防泄露 + Kill Switch）".to_string()));
-                    }
-                    ScenePreset::Compat => {
-                        self.settings.tun_stack = t_core::config::TunStackMode::GVisor;
-                        self.settings.dns_strategy = t_core::config::DnsStrategy::RedirHost;
-                        self.settings.override_dns = false;
-                        self.settings.ipv6 = false;
-                        self.settings.enable_mux = false;
-                        self.settings.enable_tls_fragment = false;
-                        self.settings.tcp_concurrent = false;
-                        self.settings.anti_webrtc = false;
-                        self.settings.anti_dns_leak = false;
-                        self.settings.anti_ip_leak = false;
-                        self.settings.kill_switch = false;
-                        self.banner_msg = Some((false, "已应用「兼容避坑」预设（gVisor + 兼容 DNS）".to_string()));
-                    }
-                }
-                if !self.settings.kill_switch && self.kill_switch_engaged {
-                    self.kill_switch_engaged = false;
-                    let engine = self.engine.clone();
-                    self.perform(
-                        async move { engine.set_helper_killswitch(false).await },
-                        Message::KillSwitchReleased,
-                    );
-                }
-                self.save_settings_quiet();
-                self.toggle_and_reconnect(|_| {});
             }
             Message::ToggleLocalProxy => {
                 self.settings.enable_local_proxy = !self.settings.enable_local_proxy;

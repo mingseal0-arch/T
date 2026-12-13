@@ -161,7 +161,8 @@ pub fn build_singbox_runtime_config(
     if direct_needs_bootstrap {
         dns_servers.push(json!({
             "tag": "dns-local",
-            "type": "local"
+            "type": "udp",
+            "server": "223.5.5.5"
         }));
     }
     if opts.dns_strategy == DnsStrategy::FakeIp {
@@ -546,12 +547,16 @@ fn build_singbox_dns_server(
     let mut fallback_local = false;
     match trimmed {
         None if default_local => {
-            obj.insert("type".into(), JsonValue::String("local".into()));
+            // Never use `type: "local"` (OS GetAddrInfoW) under Windows TUN `auto_route`,
+            // as OS DNS queries loop back into Wintun `hijack-dns` and cause 3x-10x latency spikes.
+            obj.insert("type".into(), JsonValue::String("udp".into()));
+            obj.insert("server".into(), JsonValue::String("223.5.5.5".into()));
             fallback_local = true;
         }
         None => {
+            // IP-based DoH avoids bootstrap domain resolution loops and hits nearest PoP via proxy.
             obj.insert("type".into(), JsonValue::String("https".into()));
-            obj.insert("server".into(), JsonValue::String("dns.google".into()));
+            obj.insert("server".into(), JsonValue::String("1.1.1.1".into()));
         }
         Some(s) if s.to_ascii_lowercase().starts_with("dhcp://") => {
             obj.insert("type".into(), JsonValue::String("dhcp".into()));
@@ -628,7 +633,8 @@ fn build_singbox_dns_server(
             let authority = rest.split('/').next().unwrap_or(rest);
             let (host, port) = split_host_and_port(authority);
             if host.is_empty() {
-                obj.insert("type".into(), JsonValue::String("local".into()));
+                obj.insert("type".into(), JsonValue::String("udp".into()));
+                obj.insert("server".into(), JsonValue::String("223.5.5.5".into()));
                 fallback_local = true;
             } else {
                 obj.insert("type".into(), JsonValue::String("udp".into()));

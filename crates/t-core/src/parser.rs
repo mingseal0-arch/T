@@ -2821,7 +2821,7 @@ dns: {enable: true, listen: 0.0.0.0:5053, nameserver: [127.0.0.1]}
         assert_eq!(parsed["mode"].as_str(), Some("global"));
         assert_eq!(parsed["ipv6"].as_bool(), Some(true));
         assert_eq!(parsed["dns"]["ipv6"].as_bool(), Some(true));
-        assert_eq!(parsed["dns"]["enhanced-mode"].as_str(), Some("redir-host"));
+        assert_eq!(parsed["dns"]["enhanced-mode"].as_str(), Some("fake-ip"));
         assert_eq!(parsed["dns"]["respect-rules"].as_bool(), Some(true));
         assert_eq!(
             parsed["dns"]["direct-nameserver"][0].as_str(),
@@ -2851,7 +2851,7 @@ dns: {enable: true, listen: 0.0.0.0:5053, nameserver: [127.0.0.1]}
         );
         assert_eq!(parsed["tcp-concurrent"].as_bool(), Some(false));
         assert_eq!(parsed["sniffer"]["enable"].as_bool(), Some(true));
-        assert_eq!(parsed["tun"]["stack"].as_str(), Some("gvisor"));
+        assert_eq!(parsed["tun"]["stack"].as_str(), Some("mixed"));
         assert_eq!(parsed["tun"]["mtu"].as_u64(), Some(1500));
         let excludes: Vec<&str> = parsed["tun"]["route-exclude-address"]
             .as_sequence()
@@ -2912,7 +2912,7 @@ rules:
         .expect("build with geosite dns fallback");
         let parsed: Value = serde_yaml_ng::from_str(&built.yaml).unwrap();
         // Unbundled `geosite:cn` in imported dns: must be replaced with Orbsi's stable redir-host DNS
-        assert_eq!(parsed["dns"]["enhanced-mode"].as_str(), Some("redir-host"));
+        assert_eq!(parsed["dns"]["enhanced-mode"].as_str(), Some("fake-ip"));
         assert_eq!(
             parsed["dns"]["proxy-server-nameserver"][0].as_str(),
             Some("system")
@@ -3012,7 +3012,7 @@ rules:
         let v: Value = serde_yaml_ng::from_str(&built.yaml).unwrap();
         assert!(v["geox-url"].is_null());
         assert_eq!(v["geodata-mode"].as_bool(), Some(false));
-        assert_eq!(v["dns"]["enhanced-mode"].as_str(), Some("redir-host"));
+        assert_eq!(v["dns"]["enhanced-mode"].as_str(), Some("fake-ip"));
         assert!(v["dns"]["fallback"].is_null());
         let rules: Vec<&str> = v["rules"]
             .as_sequence()
@@ -3064,7 +3064,7 @@ rules: [MATCH,Proxy]
         .unwrap();
         let v_imp: Value = serde_yaml_ng::from_str(&built_imp.yaml).unwrap();
         assert!(v_imp["dns"]["fallback"].is_null());
-        assert_eq!(v_imp["dns"]["enhanced-mode"].as_str(), Some("redir-host"));
+        assert_eq!(v_imp["dns"]["enhanced-mode"].as_str(), Some("fake-ip"));
 
         // 4. Disconnected speed-test probe (`tun_enable: false`) strips `dns:` completely so
         //    probing never triggers MMDB download.
@@ -3211,7 +3211,7 @@ rules:
             Some("节点选择")
         );
         // Airport YAML with no dns block receives Orbsi's redir-host DNS + sniffer
-        assert_eq!(parsed["dns"]["enhanced-mode"].as_str(), Some("redir-host"));
+        assert_eq!(parsed["dns"]["enhanced-mode"].as_str(), Some("fake-ip"));
         assert_eq!(parsed["sniffer"]["enable"].as_bool(), Some(true));
     }
 

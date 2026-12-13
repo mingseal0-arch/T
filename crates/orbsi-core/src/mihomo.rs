@@ -391,6 +391,9 @@ impl ProxyEngine {
                 anti_webrtc: settings.anti_webrtc,
                 anti_dns_leak: settings.anti_dns_leak,
                 anti_ip_leak: settings.anti_ip_leak,
+                tun_stack: settings.tun_stack,
+                dns_strategy: settings.dns_strategy,
+                tcp_concurrent: settings.tcp_concurrent,
             },
         )?;
 
@@ -755,6 +758,9 @@ impl ProxyEngine {
             anti_webrtc: settings.anti_webrtc,
             anti_dns_leak: settings.anti_dns_leak,
             anti_ip_leak: settings.anti_ip_leak,
+            tun_stack: settings.tun_stack,
+            dns_strategy: settings.dns_strategy,
+            tcp_concurrent: settings.tcp_concurrent,
         })?;
         let url = format!("http://{}/configs?force=false", session.controller_addr);
         if !self.operation_is_current(operation) { return Err("连接已更换".into()); }

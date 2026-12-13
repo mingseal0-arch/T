@@ -123,6 +123,17 @@ mod win_service {
             if !cfg_path.is_file() {
                 return Err(format!("运行配置文件不存在: {}", cfg_path.display()));
             }
+            let valid_ext = cfg_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| {
+                    e.eq_ignore_ascii_case("yaml")
+                        || e.eq_ignore_ascii_case("yml")
+                        || e.eq_ignore_ascii_case("json")
+                });
+            if !valid_ext {
+                return Err("配置文件扩展名不受支持（仅允许 .yaml / .yml / .json）".to_string());
+            }
 
             self.stop_core();
 
@@ -137,11 +148,18 @@ mod win_service {
                 .try_clone()
                 .map_err(|e| format!("复制日志句柄失败: {e}"))?;
 
-            let child = Command::new(&self.core_exe)
-                .arg("-d")
-                .arg(&home_path)
-                .arg("-f")
-                .arg(&cfg_path)
+            let is_singbox = self
+                .core_exe
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().contains("sing-box"));
+            let mut cmd = Command::new(&self.core_exe);
+            if is_singbox {
+                cmd.arg("run").arg("-c").arg(&cfg_path).arg("-D").arg(&home_path);
+            } else {
+                cmd.arg("-d").arg(&home_path).arg("-f").arg(&cfg_path);
+            }
+            let child = cmd
                 // Cap Go GC heap so mihomo.exe stays ~35-70 MB even with 140k+ rulesets
                 .env("GOMEMLIMIT", "96MiB")
                 .env("GOGC", "40")
@@ -150,7 +168,7 @@ mod win_service {
                 .stderr(Stdio::from(log_err))
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
-                .map_err(|e| format!("启动 Mihomo 失败: {e}"))?;
+                .map_err(|e| format!("启动代理内核失败: {e}"))?;
 
             let pid = child.id();
             let job = create_kill_on_close_job(&child);

@@ -3,7 +3,7 @@ use serde_yaml_ng::{Mapping, Value};
 use std::collections::HashSet;
 use url::Url;
 
-use crate::config::{NodeItem, ProxyMode};
+use crate::config::{DnsStrategy, NodeItem, ProxyMode, TunStackMode};
 
 #[derive(Debug, Clone)]
 pub struct ParsedProfile {
@@ -37,8 +37,14 @@ pub struct RuntimeConfigOptions {
     pub anti_webrtc: bool,
     /// Block external DoT(853) and force public DoH resolvers through proxy.
     pub anti_dns_leak: bool,
-    /// Enable strict TUN route, block global IPv6 when IPv6 is off, and block QUIC(UDP 443).
+    /// Block strict TUN route, block global IPv6 when IPv6 is off, and block QUIC(UDP 443).
     pub anti_ip_leak: bool,
+    /// TUN stack (`gvisor`, `mixed`, or `system`).
+    pub tun_stack: TunStackMode,
+    /// DNS resolution strategy (`RedirHost` or `FakeIp`).
+    pub dns_strategy: DnsStrategy,
+    /// Concurrent TCP dialing (off by default).
+    pub tcp_concurrent: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -81,9 +87,20 @@ pub fn subscription_nodes(raw: &str) -> Result<Vec<NodeItem>, String> {
 }
 
 pub(crate) fn subscription_mapping(raw: &str) -> Result<Mapping, String> {
+    const MAX_SUBSCRIPTION_BYTES: usize = 16 * 1024 * 1024;
+    if raw.len() > MAX_SUBSCRIPTION_BYTES {
+        return Err("订阅内容过大（超过 16MB 安全限制），已拒绝解析".to_string());
+    }
     let trimmed = raw.trim().trim_start_matches('\u{feff}');
     if trimmed.is_empty() {
         return Err("订阅内容为空，请检查链接或 YAML 文件".to_string());
+    }
+    let head_lower = trimmed
+        .get(..64)
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    if head_lower.starts_with("<!doctype html") || head_lower.starts_with("<html") {
+        return Err("订阅返回了 HTML 网页而非节点配置，可能被验证页或网关拦截".to_string());
     }
 
     // 1. Try parsing directly as Clash/Mihomo YAML
@@ -387,7 +404,10 @@ pub fn build_runtime_config(
     map.insert(Value::String("ipv6".into()), Value::Bool(opts.ipv6));
     map.insert(Value::String("log-level".into()), Value::String("warning".into()));
     map.insert(Value::String("unified-delay".into()), Value::Bool(true));
-    map.insert(Value::String("tcp-concurrent".into()), Value::Bool(false));
+    map.insert(
+        Value::String("tcp-concurrent".into()),
+        Value::Bool(opts.tcp_concurrent),
+    );
     map.insert(Value::String("keep-alive-idle".into()), Value::Number(15.into()));
     map.insert(
         Value::String("keep-alive-interval".into()),
@@ -509,6 +529,7 @@ pub fn build_runtime_config(
                     &opts.direct_dns,
                     &opts.proxy_dns,
                     &opts.direct_rules,
+                    opts.dns_strategy,
                 ),
             );
         } else {
@@ -526,7 +547,7 @@ pub fn build_runtime_config(
     // Pure TUN Virtual NIC block (Mihomo v1.19.34 Windows defaults with full LAN/broadcast bypass)
     map.insert(
         Value::String("tun".into()),
-        build_tun_value(opts.tun_enable, opts.ipv6, opts.anti_ip_leak),
+        build_tun_value(opts.tun_enable, opts.ipv6, opts.anti_ip_leak, opts.tun_stack),
     );
 
     let yaml = serde_yaml_ng::to_string(&Value::Mapping(map))
@@ -540,7 +561,7 @@ pub fn build_runtime_config(
     })
 }
 
-fn build_tun_value(enable: bool, _ipv6: bool, strict_route: bool) -> Value {
+fn build_tun_value(enable: bool, _ipv6: bool, strict_route: bool, tun_stack: TunStackMode) -> Value {
     let mut tun = Mapping::new();
     tun.insert(Value::String("enable".into()), Value::Bool(enable));
     #[cfg(not(any(target_os = "macos", target_os = "android")))]
@@ -551,9 +572,14 @@ fn build_tun_value(enable: bool, _ipv6: bool, strict_route: bool) -> Value {
         tun.insert("inet4-address".into(), Value::Sequence(vec!["198.18.0.1/30".into()]));
         if _ipv6 { tun.insert("inet6-address".into(), Value::Sequence(vec!["fdfe:dcba:9876::1/126".into()])); }
     }
-    // Use `gvisor` user-space TCP/UDP stack by default so Wintun never collides with third-party
+    // User-space `gvisor` stack is default so Wintun never collides with third-party
     // AV/firewall WFP or NDIS callout drivers (e.g. Kaspersky, AdGuard WFP) in Windows `NETIO`.
-    tun.insert(Value::String("stack".into()), Value::String("gvisor".into()));
+    let stack_str = if cfg!(target_os = "android") {
+        "gvisor"
+    } else {
+        tun_stack.as_str()
+    };
+    tun.insert(Value::String("stack".into()), Value::String(stack_str.into()));
     // Standard 1500 MTU prevents jumbo-frame PMTU blackholes on Wi-Fi, PPPoE, and Hyper-V NICs.
     tun.insert(Value::String("mtu".into()), Value::Number(1500.into()));
     tun.insert(Value::String("auto-route".into()), Value::Bool(!cfg!(any(target_os = "macos", target_os = "android"))));
@@ -737,7 +763,14 @@ fn harden_imported_dns(
     if needs_replacement {
         map.insert(
             key,
-            build_stable_redir_dns(ipv6, primary_group, direct_dns, &[], direct_rules),
+            build_stable_redir_dns(
+                ipv6,
+                primary_group,
+                direct_dns,
+                &[],
+                direct_rules,
+                DnsStrategy::RedirHost,
+            ),
         );
         return;
     }
@@ -846,6 +879,7 @@ fn build_stable_redir_dns(
     direct_dns: &[String],
     proxy_dns: &[String],
     direct_rules: &[String],
+    dns_strategy: DnsStrategy,
 ) -> Value {
     let domestic_dns = resolve_direct_dns_values(direct_dns);
 
@@ -887,10 +921,38 @@ fn build_stable_redir_dns(
     );
     dns.insert(Value::String("prefer-h3".into()), Value::Bool(false));
     dns.insert(Value::String("ipv6".into()), Value::Bool(ipv6));
+    let enhanced_mode = match dns_strategy {
+        DnsStrategy::RedirHost => "redir-host",
+        DnsStrategy::FakeIp => "fake-ip",
+    };
     dns.insert(
         Value::String("enhanced-mode".into()),
-        Value::String("redir-host".into()),
+        Value::String(enhanced_mode.into()),
     );
+    if dns_strategy == DnsStrategy::FakeIp {
+        dns.insert(
+            Value::String("fake-ip-range".into()),
+            Value::String("198.18.0.1/16".into()),
+        );
+        dns.insert(
+            Value::String("fake-ip-filter".into()),
+            Value::Sequence(
+                [
+                    "*.lan",
+                    "+.local",
+                    "+.home.arpa",
+                    "+.msftconnecttest.com",
+                    "+.msftncsi.com",
+                    "time.*",
+                    "ntp.*",
+                    "localhost.ptlogin2.qq.com",
+                ]
+                .into_iter()
+                .map(|s| Value::String(s.into()))
+                .collect(),
+            ),
+        );
+    }
     dns.insert(Value::String("respect-rules".into()), Value::Bool(true));
     dns.insert(
         Value::String("direct-nameserver-follow-policy".into()),

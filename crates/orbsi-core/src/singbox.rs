@@ -1,0 +1,541 @@
+use serde_json::{json, Map, Value as JsonValue};
+use serde_yaml_ng::Value as YamlValue;
+
+use crate::config::{DnsStrategy, NodeItem, ProxyMode};
+use crate::parser::{subscription_mapping, RuntimeConfigOptions};
+
+#[derive(Debug, Clone)]
+pub struct SingBoxConfigResult {
+    pub json: String,
+    pub primary_group: String,
+    pub nodes: Vec<NodeItem>,
+}
+
+/// Converts any supported subscription (Clash YAML, sing-box JSON, or proxy URI list) into a
+/// hardened sing-box JSON configuration with `experimental.clash_api` enabled so the existing
+/// controller client can manage nodes, delay tests, traffic streams, and active connections.
+pub fn build_singbox_runtime_config(
+    raw_profile: &str,
+    opts: &RuntimeConfigOptions,
+) -> Result<SingBoxConfigResult, String> {
+    let mut map = subscription_mapping(raw_profile)?;
+    crate::providers::expand(&mut map)?;
+
+    let primary_group = "PROXY".to_string();
+    let mut outbounds: Vec<JsonValue> = Vec::new();
+    let mut node_tags: Vec<String> = Vec::new();
+    let mut nodes: Vec<NodeItem> = Vec::new();
+
+    if let Some(proxies) = map.get("proxies").and_then(YamlValue::as_sequence) {
+        for (idx, item) in proxies.iter().enumerate() {
+            let Some(pm) = item.as_mapping() else {
+                continue;
+            };
+            if let Some((ob, node)) = mihomo_proxy_to_singbox(pm, idx + 1) {
+                node_tags.push(node.name.clone());
+                nodes.push(node);
+                outbounds.push(ob);
+            }
+        }
+    }
+
+    if node_tags.is_empty() {
+        return Err("未在配置中解析出可用于 sing-box 的代理节点".to_string());
+    }
+
+    let mut ordered_tags = node_tags.clone();
+    if let Some(ref selected) = opts.selected_node {
+        if let Some(pos) = ordered_tags.iter().position(|t| t == selected) {
+            let tag = ordered_tags.remove(pos);
+            ordered_tags.insert(0, tag);
+        }
+    }
+
+    let mut full_outbounds = vec![
+        json!({
+            "type": "selector",
+            "tag": primary_group,
+            "outbounds": ordered_tags,
+            "default": ordered_tags[0],
+        }),
+        json!({
+            "type": "direct",
+            "tag": "direct"
+        }),
+        json!({
+            "type": "block",
+            "tag": "block"
+        }),
+    ];
+    full_outbounds.extend(outbounds);
+
+    let tun_mtu = match opts.tun_stack {
+        crate::config::TunStackMode::GVisor => 9000,
+        _ => 1500,
+    };
+    let inbounds = if opts.tun_enable {
+        vec![json!({
+            "type": "tun",
+            "tag": "tun-in",
+            "interface_name": "T",
+            "address": if opts.ipv6 {
+                json!(["198.18.0.1/30", "fdfe:dcba:9876::1/126"])
+            } else {
+                json!(["198.18.0.1/30"])
+            },
+            "mtu": tun_mtu,
+            "auto_route": true,
+            "strict_route": opts.anti_ip_leak,
+            "stack": opts.tun_stack.as_str(),
+            "sniff": true,
+            "sniff_override_destination": false,
+            "route_exclude_address": [
+                "0.0.0.0/8",
+                "10.0.0.0/8",
+                "100.64.0.0/10",
+                "127.0.0.0/8",
+                "169.254.0.0/16",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "224.0.0.0/4",
+                "240.0.0.0/4",
+                "255.255.255.255/32",
+                "::1/128",
+                "fc00::/7",
+                "fe80::/10",
+                "ff00::/8"
+            ]
+        })]
+    } else {
+        vec![]
+    };
+
+    let direct_dns_addr = opts
+        .direct_dns
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("system"))
+        .unwrap_or("local")
+        .to_string();
+
+    let proxy_dns_addr = opts
+        .proxy_dns
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://dns.google/dns-query")
+        .to_string();
+
+    let mut dns_servers = vec![
+        json!({
+            "tag": "dns-proxy",
+            "address": proxy_dns_addr,
+            "detour": primary_group
+        }),
+        json!({
+            "tag": "dns-direct",
+            "address": direct_dns_addr,
+            "detour": "direct"
+        }),
+        json!({
+            "tag": "dns-block",
+            "address": "rcode://success"
+        }),
+    ];
+    if opts.dns_strategy == DnsStrategy::FakeIp {
+        dns_servers.push(json!({
+            "tag": "dns-fakeip",
+            "address": "fakeip"
+        }));
+    }
+
+    let mut dns_rules = vec![json!({
+        "outbound": "any",
+        "server": "dns-direct"
+    })];
+    if opts.dns_strategy == DnsStrategy::FakeIp {
+        dns_rules.push(json!({
+            "query_type": ["A", "AAAA"],
+            "server": "dns-fakeip"
+        }));
+    }
+
+    let mut route_rules: Vec<JsonValue> = vec![
+        json!({ "action": "sniff" }),
+        json!({ "protocol": "dns", "action": "hijack-dns" }),
+    ];
+
+    if opts.anti_webrtc {
+        route_rules.push(json!({
+            "network": "udp",
+            "port": [3478, 5349, 19302, 19303, 19304, 19305],
+            "outbound": "block"
+        }));
+    }
+    if opts.anti_dns_leak {
+        route_rules.push(json!({
+            "port": [853],
+            "outbound": "block"
+        }));
+    }
+    if opts.anti_ip_leak && !opts.ipv6 {
+        route_rules.push(json!({
+            "ip_cidr": ["2000::/3"],
+            "outbound": "block"
+        }));
+    }
+
+    append_user_route_rules(&mut route_rules, &opts.direct_rules, "direct");
+    append_user_route_rules(&mut route_rules, &opts.proxy_rules, &primary_group);
+
+    let default_final = match opts.mode {
+        ProxyMode::Direct => "direct",
+        ProxyMode::Global | ProxyMode::Rule => &primary_group,
+    };
+
+    let mut dns_obj = Map::new();
+    dns_obj.insert("servers".into(), JsonValue::Array(dns_servers));
+    dns_obj.insert("rules".into(), JsonValue::Array(dns_rules));
+    dns_obj.insert(
+        "final".into(),
+        JsonValue::String(if opts.dns_strategy == DnsStrategy::FakeIp {
+            "dns-fakeip".into()
+        } else {
+            "dns-proxy".into()
+        }),
+    );
+    dns_obj.insert(
+        "strategy".into(),
+        JsonValue::String(if opts.ipv6 { "prefer_ipv4" } else { "ipv4_only" }.into()),
+    );
+    if opts.dns_strategy == DnsStrategy::FakeIp {
+        dns_obj.insert(
+            "fakeip".into(),
+            json!({
+                "enabled": true,
+                "inet4_range": "198.18.0.0/15"
+            }),
+        );
+    }
+
+    let config = json!({
+        "log": {
+            "level": "warn",
+            "timestamp": true
+        },
+        "dns": JsonValue::Object(dns_obj),
+        "inbounds": inbounds,
+        "outbounds": full_outbounds,
+        "route": {
+            "auto_detect_interface": true,
+            "rules": route_rules,
+            "final": default_final
+        },
+        "experimental": {
+            "clash_api": {
+                "external_controller": opts.controller_addr,
+                "secret": opts.controller_secret,
+                "default_mode": opts.mode.as_mihomo_str()
+            }
+        }
+    });
+
+    let json = serde_json::to_string_pretty(&config)
+        .map_err(|e| format!("序列化 sing-box 配置失败: {e}"))?;
+
+    Ok(SingBoxConfigResult {
+        json,
+        primary_group,
+        nodes,
+    })
+}
+
+fn append_user_route_rules(out: &mut Vec<JsonValue>, entries: &[String], target: &str) {
+    for raw in entries {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(proc_name) = trimmed.strip_prefix("PROCESS-NAME:") {
+            let name = proc_name.trim();
+            if !name.is_empty() {
+                out.push(json!({
+                    "process_name": [name],
+                    "outbound": target
+                }));
+            }
+            continue;
+        }
+        if trimmed.contains('/') || trimmed.parse::<std::net::IpAddr>().is_ok() {
+            let cidr = if trimmed.contains('/') {
+                trimmed.to_string()
+            } else if trimmed.contains(':') {
+                format!("{trimmed}/128")
+            } else {
+                format!("{trimmed}/32")
+            };
+            out.push(json!({
+                "ip_cidr": [cidr],
+                "outbound": target
+            }));
+        } else {
+            let domain = trimmed.trim_start_matches("+.").trim_start_matches('.');
+            if !domain.is_empty() {
+                out.push(json!({
+                    "domain_suffix": [domain],
+                    "outbound": target
+                }));
+            }
+        }
+    }
+}
+
+fn y_str(m: &serde_yaml_ng::Mapping, key: &str) -> Option<String> {
+    m.get(YamlValue::String(key.into()))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn y_u64(m: &serde_yaml_ng::Mapping, key: &str) -> Option<u64> {
+    m.get(YamlValue::String(key.into()))
+        .and_then(|v| v.as_u64())
+}
+
+fn y_bool(m: &serde_yaml_ng::Mapping, key: &str) -> Option<bool> {
+    m.get(YamlValue::String(key.into()))
+        .and_then(|v| v.as_bool())
+}
+
+fn mihomo_proxy_to_singbox(
+    m: &serde_yaml_ng::Mapping,
+    idx: usize,
+) -> Option<(JsonValue, NodeItem)> {
+    let kind = y_str(m, "type")?.to_ascii_lowercase();
+    let server = y_str(m, "server")?;
+    let port = y_u64(m, "port")? as u16;
+    let name = y_str(m, "name").unwrap_or_else(|| format!("Node-{idx}"));
+
+    let mut ob = Map::new();
+    ob.insert("tag".into(), JsonValue::String(name.clone()));
+    ob.insert("server".into(), JsonValue::String(server.clone()));
+    ob.insert("server_port".into(), JsonValue::Number(port.into()));
+
+    let proto_label = match kind.as_str() {
+        "vless" => {
+            ob.insert("type".into(), "vless".into());
+            ob.insert("uuid".into(), y_str(m, "uuid")?.into());
+            if let Some(flow) = y_str(m, "flow") {
+                ob.insert("flow".into(), flow.into());
+            }
+            apply_tls_and_transport(m, &mut ob);
+            "VLESS"
+        }
+        "vmess" => {
+            ob.insert("type".into(), "vmess".into());
+            ob.insert("uuid".into(), y_str(m, "uuid")?.into());
+            ob.insert("alter_id".into(), y_u64(m, "alterId").unwrap_or(0).into());
+            ob.insert(
+                "security".into(),
+                y_str(m, "cipher").unwrap_or_else(|| "auto".into()).into(),
+            );
+            apply_tls_and_transport(m, &mut ob);
+            "VMess"
+        }
+        "trojan" => {
+            ob.insert("type".into(), "trojan".into());
+            ob.insert("password".into(), y_str(m, "password")?.into());
+            apply_tls_and_transport(m, &mut ob);
+            "Trojan"
+        }
+        "hysteria2" => {
+            ob.insert("type".into(), "hysteria2".into());
+            ob.insert("password".into(), y_str(m, "password")?.into());
+            let mut tls = Map::new();
+            tls.insert("enabled".into(), JsonValue::Bool(true));
+            if let Some(sni) = y_str(m, "sni").or_else(|| y_str(m, "servername")) {
+                tls.insert("server_name".into(), sni.into());
+            }
+            if y_bool(m, "skip-cert-verify") == Some(true) {
+                tls.insert("insecure".into(), JsonValue::Bool(true));
+            }
+            ob.insert("tls".into(), JsonValue::Object(tls));
+            "HY2"
+        }
+        "tuic" => {
+            ob.insert("type".into(), "tuic".into());
+            ob.insert("uuid".into(), y_str(m, "uuid")?.into());
+            if let Some(pw) = y_str(m, "password") {
+                ob.insert("password".into(), pw.into());
+            }
+            let mut tls = Map::new();
+            tls.insert("enabled".into(), JsonValue::Bool(true));
+            if let Some(sni) = y_str(m, "sni").or_else(|| y_str(m, "servername")) {
+                tls.insert("server_name".into(), sni.into());
+            }
+            if y_bool(m, "skip-cert-verify") == Some(true) {
+                tls.insert("insecure".into(), JsonValue::Bool(true));
+            }
+            ob.insert("tls".into(), JsonValue::Object(tls));
+            "TUIC"
+        }
+        "anytls" => {
+            ob.insert("type".into(), "anytls".into());
+            ob.insert("password".into(), y_str(m, "password")?.into());
+            apply_tls_and_transport(m, &mut ob);
+            "AnyTLS"
+        }
+        "ss" | "shadowsocks" => {
+            ob.insert("type".into(), "shadowsocks".into());
+            ob.insert("method".into(), y_str(m, "cipher")?.into());
+            ob.insert("password".into(), y_str(m, "password")?.into());
+            "SS"
+        }
+        _ => return None,
+    };
+
+    let node = NodeItem {
+        name,
+        protocol: proto_label.to_string(),
+        region_code: String::new(),
+        server,
+        port,
+        delay_ms: None,
+    };
+    Some((JsonValue::Object(ob), node))
+}
+
+fn apply_tls_and_transport(m: &serde_yaml_ng::Mapping, ob: &mut Map<String, JsonValue>) {
+    let tls_enabled = y_bool(m, "tls") == Some(true)
+        || m.get(YamlValue::String("reality-opts".into())).is_some();
+    if tls_enabled {
+        let mut tls = Map::new();
+        tls.insert("enabled".into(), JsonValue::Bool(true));
+        if let Some(sni) = y_str(m, "servername").or_else(|| y_str(m, "sni")) {
+            tls.insert("server_name".into(), sni.into());
+        }
+        if y_bool(m, "skip-cert-verify") == Some(true) {
+            tls.insert("insecure".into(), JsonValue::Bool(true));
+        }
+        if let Some(fp) = y_str(m, "client-fingerprint") {
+            tls.insert(
+                "utls".into(),
+                json!({
+                    "enabled": true,
+                    "fingerprint": fp
+                }),
+            );
+        }
+        if let Some(reality) = m
+            .get(YamlValue::String("reality-opts".into()))
+            .and_then(|v| v.as_mapping())
+        {
+            let mut r = Map::new();
+            r.insert("enabled".into(), JsonValue::Bool(true));
+            if let Some(pk) = y_str(reality, "public-key") {
+                r.insert("public_key".into(), pk.into());
+            }
+            if let Some(sid) = y_str(reality, "short-id") {
+                r.insert("short_id".into(), sid.into());
+            }
+            tls.insert("reality".into(), JsonValue::Object(r));
+        }
+        ob.insert("tls".into(), JsonValue::Object(tls));
+    }
+
+    if let Some(net) = y_str(m, "network") {
+        match net.to_ascii_lowercase().as_str() {
+            "ws" => {
+                let mut tr = Map::new();
+                tr.insert("type".into(), "ws".into());
+                if let Some(ws_opts) = m
+                    .get(YamlValue::String("ws-opts".into()))
+                    .and_then(|v| v.as_mapping())
+                {
+                    if let Some(path) = y_str(ws_opts, "path") {
+                        tr.insert("path".into(), path.into());
+                    }
+                    if let Some(headers) = ws_opts
+                        .get(YamlValue::String("headers".into()))
+                        .and_then(|v| v.as_mapping())
+                    {
+                        if let Some(host) = y_str(headers, "Host") {
+                            tr.insert("headers".into(), json!({ "Host": host }));
+                        }
+                    }
+                }
+                ob.insert("transport".into(), JsonValue::Object(tr));
+            }
+            "grpc" => {
+                let mut tr = Map::new();
+                tr.insert("type".into(), "grpc".into());
+                if let Some(grpc_opts) = m
+                    .get(YamlValue::String("grpc-opts".into()))
+                    .and_then(|v| v.as_mapping())
+                {
+                    if let Some(svc) = y_str(grpc_opts, "grpc-service-name") {
+                        tr.insert("service_name".into(), svc.into());
+                    }
+                }
+                ob.insert("transport".into(), JsonValue::Object(tr));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::TunStackMode;
+
+    #[test]
+    fn builds_valid_singbox_json_with_gvisor_fakeip_and_clash_api() {
+        let yaml = r#"
+proxies:
+  - name: JP-VLESS
+    type: vless
+    server: 1.2.3.4
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tls: true
+    servername: example.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: pubkey123
+      short-id: abcd
+  - name: US-HY2
+    type: hysteria2
+    server: 5.6.7.8
+    port: 443
+    password: secret
+    sni: hy.example.com
+"#;
+        let opts = RuntimeConfigOptions {
+            controller_addr: "127.0.0.1:19090".into(),
+            controller_secret: "tok".into(),
+            mode: ProxyMode::Rule,
+            tun_enable: true,
+            tun_stack: TunStackMode::GVisor,
+            dns_strategy: DnsStrategy::FakeIp,
+            direct_rules: vec!["example.cn".into(), "PROCESS-NAME:chrome.exe".into()],
+            anti_webrtc: true,
+            ..Default::default()
+        };
+        let res = build_singbox_runtime_config(yaml, &opts).unwrap();
+        assert_eq!(res.nodes.len(), 2);
+        let parsed: JsonValue = serde_json::from_str(&res.json).unwrap();
+        assert_eq!(parsed["inbounds"][0]["stack"], "gvisor");
+        assert_eq!(parsed["inbounds"][0]["mtu"], 9000);
+        assert_eq!(parsed["dns"]["fakeip"]["enabled"], true);
+        assert_eq!(
+            parsed["experimental"]["clash_api"]["external_controller"],
+            "127.0.0.1:19090"
+        );
+        assert_eq!(parsed["outbounds"][0]["type"], "selector");
+        assert_eq!(parsed["outbounds"][3]["type"], "vless");
+        assert_eq!(parsed["outbounds"][3]["tls"]["reality"]["enabled"], true);
+        assert_eq!(parsed["outbounds"][4]["type"], "hysteria2");
+    }
+}

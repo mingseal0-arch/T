@@ -65,6 +65,73 @@ impl MiniStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TunStackMode {
+    #[default]
+    GVisor,
+    Mixed,
+    System,
+}
+
+impl TunStackMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GVisor => "gvisor",
+            Self::Mixed => "mixed",
+            Self::System => "system",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GVisor => "gVisor (高兼容)",
+            Self::Mixed => "Mixed (混合)",
+            Self::System => "System (系统栈)",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::GVisor => Self::Mixed,
+            Self::Mixed => Self::System,
+            Self::System => Self::GVisor,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsStrategy {
+    #[default]
+    RedirHost,
+    FakeIp,
+}
+
+impl DnsStrategy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RedirHost => "RedirHost (兼容)",
+            Self::FakeIp => "Fake-IP (极速)",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::RedirHost => Self::FakeIp,
+            Self::FakeIp => Self::RedirHost,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CoreEngine {
+    #[default]
+    Mihomo,
+    SingBox,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -151,6 +218,18 @@ pub struct AppSettings {
     /// Optional custom display names for nodes (`original_node_name -> custom_display_name`).
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub node_aliases: std::collections::HashMap<String, String>,
+    /// TUN network stack (`gvisor` default for AV/AdGuard compatibility, `mixed`, or `system`).
+    #[serde(default)]
+    pub tun_stack: TunStackMode,
+    /// DNS resolution mode (`redir_host` default, or `fake_ip` for zero-RTT proxy DNS).
+    #[serde(default)]
+    pub dns_strategy: DnsStrategy,
+    /// Concurrent TCP dialing (off by default to avoid triggering AV port-scan heuristics).
+    #[serde(default)]
+    pub tcp_concurrent: bool,
+    /// Selected proxy core engine (`mihomo` default, or `sing_box` when bundled/installed).
+    #[serde(default)]
+    pub core_engine: CoreEngine,
 }
 
 impl AppSettings {
@@ -198,6 +277,10 @@ impl Default for AppSettings {
             active_profile_id: None,
             selected_node: None,
             node_aliases: std::collections::HashMap::new(),
+            tun_stack: TunStackMode::GVisor,
+            dns_strategy: DnsStrategy::RedirHost,
+            tcp_concurrent: false,
+            core_engine: CoreEngine::Mihomo,
         }
     }
 }

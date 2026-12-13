@@ -504,6 +504,23 @@ pub fn set_kill_switch_firewall(_enable: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Performs an emergency network recovery: clears residual system proxy, disables Kill Switch
+/// firewall rules, and flushes OS DNS cache.
+pub fn emergency_network_reset() -> Vec<String> {
+    let mut actions = Vec::new();
+    match clear_system_proxy() {
+        Ok(()) => actions.push("已清理系统代理设置".to_string()),
+        Err(e) => actions.push(format!("清理系统代理失败: {e}")),
+    }
+    match set_kill_switch_firewall(false) {
+        Ok(()) => actions.push("已移除断流防火墙规则".to_string()),
+        Err(e) => actions.push(format!("移除断流防火墙规则失败: {e}")),
+    }
+    flush_windows_dns_cache();
+    actions.push("已刷新系统 DNS 缓存".to_string());
+    actions
+}
+
 #[cfg(windows)]
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

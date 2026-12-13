@@ -1346,6 +1346,8 @@ pub fn settings(s: Style) -> AnyElement {
     });
     let direct_dns = ui.observe(|a| a.settings.direct_dns.clone());
     let proxy_dns = ui.observe(|a| a.settings.proxy_dns.clone());
+    let tun_stack = ui.observe(|a| a.settings.tun_stack);
+    let dns_strategy = ui.observe(|a| a.settings.dns_strategy);
     #[cfg(not(target_os = "android"))]
     let pref = ui.observe(|a| a.settings.ui_scale_percent);
     #[cfg(windows)]
@@ -1613,6 +1615,30 @@ pub fn settings(s: Style) -> AnyElement {
             Message::ToggleOverrideDns,
         ))
         .child(dns_section)
+        .child(
+            s.card()
+                .h(s.p(40.))
+                .px(s.p(10.))
+                .flex_row()
+                .items_center()
+                .gap(s.p(8.))
+                .child(s.image(I::GlobeSimpleDuotone, 16., p.accent))
+                .child(
+                    s.text("DNS 解析模式", 13., p.text_primary, true)
+                        .flex_1(),
+                )
+                .child(dynamic(move || {
+                    let mode = dns_strategy.get();
+                    chip(
+                        s,
+                        mode.label(),
+                        Some(I::ArrowsClockwiseDuotone),
+                        Message::ToggleDnsStrategy,
+                        false,
+                        true,
+                    )
+                })),
+        )
         .child(section_label("安全与防泄露"))
         .child(toggle(
             s,
@@ -1753,6 +1779,82 @@ pub fn settings(s: Style) -> AnyElement {
                         )
                     }
                 })),
+        )
+        .child(
+            s.card()
+                .h(s.p(40.))
+                .px(s.p(10.))
+                .flex_row()
+                .items_center()
+                .gap(s.p(8.))
+                .child(s.image(I::SlidersHorizontalDuotone, 16., p.accent))
+                .child(
+                    s.text("TUN 协议栈", 13., p.text_primary, true)
+                        .flex_1(),
+                )
+                .child(dynamic(move || {
+                    let st = tun_stack.get();
+                    chip(
+                        s,
+                        st.label(),
+                        Some(I::ArrowsClockwiseDuotone),
+                        Message::CycleTunStack,
+                        false,
+                        true,
+                    )
+                })),
+        )
+        .child(toggle(
+            s,
+            "并发 TCP 拨号",
+            "",
+            (I::SlidersHorizontalDuotone, I::SlidersHorizontalDuotone),
+            |a| a.tcp_concurrent,
+            Message::ToggleTcpConcurrent,
+        ))
+        .child(
+            s.card()
+                .h(s.p(40.))
+                .px(s.p(10.))
+                .flex_row()
+                .items_center()
+                .gap(s.p(8.))
+                .child(s.image(I::ShieldCheckDuotone, 16., p.accent))
+                .child(
+                    view()
+                        .flex_1()
+                        .child(s.text("环境冲突体检", 13., p.text_primary, true)),
+                )
+                .child(chip(
+                    s,
+                    "一键检测",
+                    Some(I::ShieldCheckDuotone),
+                    Message::RunEnvCheck,
+                    false,
+                    true,
+                )),
+        )
+        .child(
+            s.card()
+                .h(s.p(40.))
+                .px(s.p(10.))
+                .flex_row()
+                .items_center()
+                .gap(s.p(8.))
+                .child(s.image(I::TrashDuotone, 16., p.accent))
+                .child(
+                    view()
+                        .flex_1()
+                        .child(s.text("网络一键急救", 13., p.text_primary, true)),
+                )
+                .child(chip(
+                    s,
+                    "重置网络",
+                    Some(I::TrashDuotone),
+                    Message::EmergencyNetworkReset,
+                    false,
+                    true,
+                )),
         )
         .child(
             s.card()

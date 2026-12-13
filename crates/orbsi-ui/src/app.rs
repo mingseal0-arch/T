@@ -230,6 +230,11 @@ pub enum Message {
     ToggleKillSwitch,
     ReleaseKillSwitch,
     ToggleCompactNodes,
+    CycleTunStack,
+    ToggleDnsStrategy,
+    ToggleTcpConcurrent,
+    RunEnvCheck,
+    EmergencyNetworkReset,
     ExportDiagnostics,
     OpenSettingsModal(SettingsModal),
     CloseSettingsModal,
@@ -1655,6 +1660,42 @@ impl OrbsiApp {
             Message::ToggleCompactNodes => {
                 self.settings.compact_nodes = !self.settings.compact_nodes;
                 self.save_settings_quiet();
+            }
+            Message::CycleTunStack => {
+                self.settings.tun_stack = self.settings.tun_stack.next();
+                self.save_settings_quiet();
+                self.banner_msg = Some((
+                    false,
+                    format!("TUN 协议栈已切换为 {}", self.settings.tun_stack.label()),
+                ));
+                self.toggle_and_reconnect(|_| {});
+            }
+            Message::ToggleDnsStrategy => {
+                self.settings.dns_strategy = self.settings.dns_strategy.toggled();
+                self.save_settings_quiet();
+                self.banner_msg = Some((
+                    false,
+                    format!("DNS 模式已切换为 {}", self.settings.dns_strategy.label()),
+                ));
+                self.toggle_and_reconnect(|_| {});
+            }
+            Message::ToggleTcpConcurrent => {
+                self.settings.tcp_concurrent = !self.settings.tcp_concurrent;
+                self.save_settings_quiet();
+                self.toggle_and_reconnect(|_| {});
+            }
+            Message::RunEnvCheck => {
+                let rep = orbsi_core::env_check::run_environment_conflict_check();
+                if rep.warnings.is_empty() {
+                    self.banner_msg = Some((false, "环境冲突体检通过：未发现明显冲突".to_string()));
+                } else {
+                    self.banner_msg = Some((true, format!("环境体检发现 {} 项提示：{}", rep.warnings.len(), rep.warnings.join("；"))));
+                }
+            }
+            Message::EmergencyNetworkReset => {
+                self.kill_switch_engaged = false;
+                let summary = orbsi_core::win_net::emergency_network_reset();
+                self.banner_msg = Some((false, format!("网络急救完成：{}", summary.join("，"))));
             }
             Message::ExportDiagnostics => {
                 let status = match &self.conn {

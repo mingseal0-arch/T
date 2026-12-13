@@ -1099,7 +1099,16 @@ impl ProxyEngine {
         let mut rtts: Vec<u32> = Vec::new();
         let rounds = 3usize;
         for _ in 0..rounds {
-            match probe_node_delay(&self.http, &sess.controller_addr, &sess.controller_secret, node_name).await {
+            match probe_delay(
+                &self.http,
+                &sess.controller_addr,
+                &sess.controller_secret,
+                node_name,
+                3500,
+                4000,
+            )
+            .await
+            {
                 DelayResult::Ok(ms) => rtts.push(ms),
                 DelayResult::Err(_) => {}
             }

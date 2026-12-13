@@ -120,7 +120,7 @@ pub fn spawn_pipe_server<F>(
                 let raw_handle = handle as usize;
                 thread::spawn(move || {
                     let h = raw_handle as HANDLE;
-                    let mut file = File::from_raw_handle(h as _);
+                    let mut file = unsafe { File::from_raw_handle(h as _) };
                     let mut line = String::new();
                     {
                         let mut reader = BufReader::new(&file);
@@ -132,7 +132,9 @@ pub fn spawn_pipe_server<F>(
                         let _ = file.write_all(b"\n");
                         let _ = file.flush();
                     }
-                    DisconnectNamedPipe(h);
+                    unsafe {
+                        DisconnectNamedPipe(h);
+                    }
                     drop(file);
                 });
             }

@@ -31,7 +31,7 @@ pub fn build_singbox_runtime_config(
             let Some(pm) = item.as_mapping() else {
                 continue;
             };
-            if let Some((ob, node)) = mihomo_proxy_to_singbox(pm, idx + 1) {
+            if let Some((ob, node)) = mihomo_proxy_to_singbox(pm, idx + 1, opts) {
                 node_tags.push(node.name.clone());
                 nodes.push(node);
                 outbounds.push(ob);
@@ -161,6 +161,19 @@ pub fn build_singbox_runtime_config(
         "outbound": "any",
         "server": "dns-direct"
     })];
+    if !opts.ipv6 {
+        dns_rules.push(json!({
+            "query_type": ["AAAA"],
+            "server": "dns-block"
+        }));
+    }
+    let use_srs = opts.use_global_rules && opts.tun_enable && opts.mode == ProxyMode::Rule;
+    if use_srs {
+        dns_rules.push(json!({
+            "rule_set": ["geosite-cn"],
+            "server": "dns-direct"
+        }));
+    }
     if opts.dns_strategy == DnsStrategy::FakeIp {
         dns_rules.push(json!({
             "query_type": ["A", "AAAA"],
@@ -196,6 +209,46 @@ pub fn build_singbox_runtime_config(
     append_user_route_rules(&mut route_rules, &opts.direct_rules, "direct");
     append_user_route_rules(&mut route_rules, &opts.proxy_rules, &primary_group);
 
+    let mut rule_sets: Vec<JsonValue> = Vec::new();
+    if use_srs {
+        rule_sets.push(json!({
+            "tag": "geosite-ads",
+            "type": "remote",
+            "format": "binary",
+            "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
+            "download_detour": primary_group,
+            "update_interval": "7d"
+        }));
+        rule_sets.push(json!({
+            "tag": "geosite-cn",
+            "type": "remote",
+            "format": "binary",
+            "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
+            "download_detour": primary_group,
+            "update_interval": "7d"
+        }));
+        rule_sets.push(json!({
+            "tag": "geoip-cn",
+            "type": "remote",
+            "format": "binary",
+            "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
+            "download_detour": primary_group,
+            "update_interval": "7d"
+        }));
+        route_rules.push(json!({
+            "ip_is_private": true,
+            "outbound": "direct"
+        }));
+        route_rules.push(json!({
+            "rule_set": ["geosite-ads"],
+            "outbound": "block"
+        }));
+        route_rules.push(json!({
+            "rule_set": ["geosite-cn", "geoip-cn"],
+            "outbound": "direct"
+        }));
+    }
+
     let default_final = match opts.mode {
         ProxyMode::Direct => "direct",
         ProxyMode::Global | ProxyMode::Rule => &primary_group,
@@ -226,6 +279,14 @@ pub fn build_singbox_runtime_config(
         );
     }
 
+    let mut route_obj = Map::new();
+    route_obj.insert("auto_detect_interface".into(), JsonValue::Bool(true));
+    route_obj.insert("rules".into(), JsonValue::Array(route_rules));
+    route_obj.insert("final".into(), JsonValue::String(default_final.to_string()));
+    if !rule_sets.is_empty() {
+        route_obj.insert("rule_set".into(), JsonValue::Array(rule_sets));
+    }
+
     let config = json!({
         "log": {
             "level": "warn",
@@ -234,11 +295,7 @@ pub fn build_singbox_runtime_config(
         "dns": JsonValue::Object(dns_obj),
         "inbounds": inbounds,
         "outbounds": full_outbounds,
-        "route": {
-            "auto_detect_interface": true,
-            "rules": route_rules,
-            "final": default_final
-        },
+        "route": JsonValue::Object(route_obj),
         "experimental": {
             "clash_api": {
                 "external_controller": opts.controller_addr,
@@ -317,6 +374,7 @@ fn y_bool(m: &serde_yaml_ng::Mapping, key: &str) -> Option<bool> {
 fn mihomo_proxy_to_singbox(
     m: &serde_yaml_ng::Mapping,
     idx: usize,
+    opts: &RuntimeConfigOptions,
 ) -> Option<(JsonValue, NodeItem)> {
     let kind = y_str(m, "type")?.to_ascii_lowercase();
     let server = y_str(m, "server")?;
@@ -332,10 +390,18 @@ fn mihomo_proxy_to_singbox(
         "vless" => {
             ob.insert("type".into(), "vless".into());
             ob.insert("uuid".into(), y_str(m, "uuid")?.into());
-            if let Some(flow) = y_str(m, "flow") {
-                ob.insert("flow".into(), flow.into());
+            let flow = y_str(m, "flow");
+            let has_vision = flow.as_deref().is_some_and(|f| f.contains("vision"));
+            if let Some(f) = flow {
+                ob.insert("flow".into(), f.into());
             }
-            apply_tls_and_transport(m, &mut ob);
+            apply_tls_and_transport(m, &mut ob, opts.enable_tls_fragment);
+            if opts.enable_mux && !has_vision {
+                ob.insert(
+                    "multiplex".into(),
+                    json!({ "enabled": true, "protocol": "h2mux", "max_connections": 4, "min_streams": 4 }),
+                );
+            }
             "VLESS"
         }
         "vmess" => {
@@ -346,13 +412,25 @@ fn mihomo_proxy_to_singbox(
                 "security".into(),
                 y_str(m, "cipher").unwrap_or_else(|| "auto".into()).into(),
             );
-            apply_tls_and_transport(m, &mut ob);
+            apply_tls_and_transport(m, &mut ob, opts.enable_tls_fragment);
+            if opts.enable_mux {
+                ob.insert(
+                    "multiplex".into(),
+                    json!({ "enabled": true, "protocol": "h2mux", "max_connections": 4, "min_streams": 4 }),
+                );
+            }
             "VMess"
         }
         "trojan" => {
             ob.insert("type".into(), "trojan".into());
             ob.insert("password".into(), y_str(m, "password")?.into());
-            apply_tls_and_transport(m, &mut ob);
+            apply_tls_and_transport(m, &mut ob, opts.enable_tls_fragment);
+            if opts.enable_mux {
+                ob.insert(
+                    "multiplex".into(),
+                    json!({ "enabled": true, "protocol": "h2mux", "max_connections": 4, "min_streams": 4 }),
+                );
+            }
             "Trojan"
         }
         "hysteria2" => {
@@ -389,13 +467,19 @@ fn mihomo_proxy_to_singbox(
         "anytls" => {
             ob.insert("type".into(), "anytls".into());
             ob.insert("password".into(), y_str(m, "password")?.into());
-            apply_tls_and_transport(m, &mut ob);
+            apply_tls_and_transport(m, &mut ob, opts.enable_tls_fragment);
             "AnyTLS"
         }
         "ss" | "shadowsocks" => {
             ob.insert("type".into(), "shadowsocks".into());
             ob.insert("method".into(), y_str(m, "cipher")?.into());
             ob.insert("password".into(), y_str(m, "password")?.into());
+            if opts.enable_mux {
+                ob.insert(
+                    "multiplex".into(),
+                    json!({ "enabled": true, "protocol": "h2mux", "max_connections": 4, "min_streams": 4 }),
+                );
+            }
             "SS"
         }
         _ => return None,
@@ -411,11 +495,18 @@ fn mihomo_proxy_to_singbox(
     Some((JsonValue::Object(ob), node))
 }
 
-fn apply_tls_and_transport(m: &serde_yaml_ng::Mapping, ob: &mut Map<String, JsonValue>) {
+fn apply_tls_and_transport(
+    m: &serde_yaml_ng::Mapping,
+    ob: &mut Map<String, JsonValue>,
+    enable_tls_fragment: bool,
+) {
     let tls_enabled = y_bool(m, "tls") == Some(true) || m.get("reality-opts").is_some();
     if tls_enabled {
         let mut tls = Map::new();
         tls.insert("enabled".into(), JsonValue::Bool(true));
+        if enable_tls_fragment {
+            tls.insert("fragment".into(), JsonValue::Bool(true));
+        }
         if let Some(sni) = y_str(m, "servername").or_else(|| y_str(m, "sni")) {
             tls.insert("server_name".into(), sni.into());
         }
@@ -547,6 +638,9 @@ proxies:
             mode: ProxyMode::Rule,
             tun_enable: true,
             enable_local_proxy: true,
+            enable_mux: true,
+            enable_tls_fragment: true,
+            use_global_rules: true,
             ..Default::default()
         };
         let res = build_singbox_runtime_config(yaml, &opts).unwrap();
@@ -554,5 +648,10 @@ proxies:
         let parsed: JsonValue = serde_json::from_str(&res.json).unwrap();
         assert_eq!(parsed["inbounds"][1]["type"].as_str(), Some("mixed"));
         assert_eq!(parsed["inbounds"][1]["listen_port"].as_u64(), Some(7897));
+        assert_eq!(parsed["outbounds"][3]["multiplex"]["enabled"].as_bool(), Some(true));
+        assert_eq!(parsed["outbounds"][3]["tls"]["fragment"].as_bool(), Some(true));
+        assert_eq!(parsed["route"]["rule_set"].as_array().map(|a| a.len()), Some(3));
+        assert_eq!(parsed["dns"]["rules"][1]["query_type"][0].as_str(), Some("AAAA"));
+        assert_eq!(parsed["dns"]["rules"][1]["server"].as_str(), Some("dns-block"));
     }
 }

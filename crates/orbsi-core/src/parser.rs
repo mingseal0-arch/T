@@ -47,6 +47,12 @@ pub struct RuntimeConfigOptions {
     pub tcp_concurrent: bool,
     /// Optional local mixed (HTTP/SOCKS5) inbound on `127.0.0.1:7897`.
     pub enable_local_proxy: bool,
+    /// Enable sing-mux (`h2mux`) multiplexing on compatible outbounds.
+    pub enable_mux: bool,
+    /// Enable TLS fragmentation (`tls.fragment`) on TLS outbounds.
+    pub enable_tls_fragment: bool,
+    /// Apply built-in global CN/overseas `.srs` split-tunneling rules.
+    pub use_global_rules: bool,
 }
 
 #[derive(Debug, Clone)]

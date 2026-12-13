@@ -233,6 +233,12 @@ pub struct AppSettings {
     /// Optional local mixed (HTTP/SOCKS5) inbound on `127.0.0.1:7897` for WSL2/Docker/CLI tools.
     #[serde(default)]
     pub enable_local_proxy: bool,
+    /// Enable sing-mux (`h2mux`) multiplexing on compatible outbounds.
+    #[serde(default)]
+    pub enable_mux: bool,
+    /// Enable TLS fragmentation (`tls.fragment`) for anti-DPI resilience.
+    #[serde(default)]
+    pub enable_tls_fragment: bool,
 }
 
 impl AppSettings {
@@ -285,6 +291,8 @@ impl Default for AppSettings {
             tcp_concurrent: false,
             core_engine: CoreEngine::SingBox,
             enable_local_proxy: false,
+            enable_mux: false,
+            enable_tls_fragment: false,
         }
     }
 }

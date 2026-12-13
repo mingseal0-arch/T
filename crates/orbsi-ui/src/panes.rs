@@ -1855,6 +1855,22 @@ pub fn settings(s: Style) -> AnyElement {
             |a| a.tcp_concurrent,
             Message::ToggleTcpConcurrent,
         ))
+        .child(toggle(
+            s,
+            "sing-mux 多路复用",
+            "",
+            (I::SlidersHorizontalDuotone, I::SlidersHorizontalDuotone),
+            |a| a.enable_mux,
+            Message::ToggleMux,
+        ))
+        .child(toggle(
+            s,
+            "TLS 分片抗干扰",
+            "",
+            (I::ShieldCheckDuotone, I::ShieldCheckFill),
+            |a| a.enable_tls_fragment,
+            Message::ToggleTlsFragment,
+        ))
         .child(
             s.card()
                 .h(s.p(40.))

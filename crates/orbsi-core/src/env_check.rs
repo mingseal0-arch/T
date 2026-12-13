@@ -95,6 +95,15 @@ pub fn run_environment_conflict_check() -> EnvironmentCheckReport {
         report.warnings.push(msg);
     }
 
+    // 3. Probe local UDP port 53 for conflicting local DNS services (e.g. SmartDNS, ICS, AdGuard Home)
+    if let Err(err) = std::net::UdpSocket::bind("127.0.0.1:53") {
+        if err.kind() == std::io::ErrorKind::AddrInUse {
+            report.warnings.push(
+                "检测到本地 127.0.0.1:53 端口已被其他服务占用，可能干扰隧道 DNS 劫持".to_string(),
+            );
+        }
+    }
+
     #[cfg(windows)]
     windows_checks(&mut report);
 

@@ -397,6 +397,9 @@ impl ProxyEngine {
             dns_strategy: settings.dns_strategy,
             tcp_concurrent: settings.tcp_concurrent,
             enable_local_proxy: settings.enable_local_proxy,
+            enable_mux: settings.enable_mux,
+            enable_tls_fragment: settings.enable_tls_fragment,
+            use_global_rules: settings.use_global_rules,
         };
         let is_singbox = cfg!(not(any(target_os = "macos", target_os = "android")))
             || settings.core_engine == crate::config::CoreEngine::SingBox;
@@ -781,6 +784,9 @@ impl ProxyEngine {
             dns_strategy: settings.dns_strategy,
             tcp_concurrent: settings.tcp_concurrent,
             enable_local_proxy: settings.enable_local_proxy,
+            enable_mux: settings.enable_mux,
+            enable_tls_fragment: settings.enable_tls_fragment,
+            use_global_rules: settings.use_global_rules,
         })?;
         let url = format!("http://{}/configs?force=false", session.controller_addr);
         if !self.operation_is_current(operation) { return Err("连接已更换".into()); }

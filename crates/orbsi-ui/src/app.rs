@@ -239,6 +239,8 @@ pub enum Message {
     ToggleCompactNodes,
     ApplyScenePreset(ScenePreset),
     ToggleLocalProxy,
+    ToggleMux,
+    ToggleTlsFragment,
     CycleTunStack,
     ToggleDnsStrategy,
     ToggleTcpConcurrent,
@@ -1728,6 +1730,16 @@ impl OrbsiApp {
                         "已关闭本地混合代理端口".to_string()
                     },
                 ));
+                self.toggle_and_reconnect(|_| {});
+            }
+            Message::ToggleMux => {
+                self.settings.enable_mux = !self.settings.enable_mux;
+                self.save_settings_quiet();
+                self.toggle_and_reconnect(|_| {});
+            }
+            Message::ToggleTlsFragment => {
+                self.settings.enable_tls_fragment = !self.settings.enable_tls_fragment;
+                self.save_settings_quiet();
                 self.toggle_and_reconnect(|_| {});
             }
             Message::CycleTunStack => {

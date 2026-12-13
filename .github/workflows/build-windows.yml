@@ -73,11 +73,29 @@ jobs:
           if (Test-Path "T-Windows-x64.zip") { Remove-Item -Force "T-Windows-x64.zip" }
           Compress-Archive -Path "$pkgDir\*" -DestinationPath "T-Windows-x64.zip" -Force
 
-      - name: Upload portable zip artifact
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (Test-Path $iscc) {
+            $pkgDir = Join-Path $env:RUNNER_TEMP "T-Windows-x64"
+            & $iscc "/DAppVersion=0.2.2" "/DSourceDir=$pkgDir" "/DOutputDir=." "installer/T.iss"
+          } else {
+            Write-Host "Inno Setup not found, skipping installer build"
+          }
+
+      - name: Upload portable zip and installer artifacts
         uses: actions/upload-artifact@v4
         with:
           name: T-Windows-x64
-          path: T-Windows-x64.zip
+          path: |
+            T-Windows-x64.zip
+            T-*-x64-setup.exe
 
       - name: Publish GitHub Release
         shell: pwsh
@@ -86,7 +104,10 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $tag = "v0.2.2"
-          $notes = "T Windows x64 便携压缩包（内含 T.exe、T-helper.exe 与最新稳定版 sing-box 内核）"
+          $notes = "T Windows x64 便携压缩包与安装器（内含 T.exe、T-helper.exe 与最新稳定版 sing-box 内核）"
+          $files = @("T-Windows-x64.zip")
+          $setup = Get-ChildItem -Filter "T-*-x64-setup.exe" | Select-Object -First 1
+          if ($setup) { $files += $setup.Name }
           $exists = $true
           try {
             gh release view $tag *> $null
@@ -95,7 +116,7 @@ jobs:
             $exists = $false
           }
           if (-not $exists) {
-            gh release create $tag T-Windows-x64.zip --title "T $tag" --notes $notes
+            gh release create $tag @files --title "T $tag" --notes $notes
           } else {
-            gh release upload $tag T-Windows-x64.zip --clobber
+            gh release upload $tag @files --clobber
           }

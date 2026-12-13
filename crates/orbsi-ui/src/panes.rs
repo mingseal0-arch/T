@@ -1886,6 +1886,14 @@ pub fn settings(s: Style) -> AnyElement {
                 )
                 .child(chip(
                     s,
+                    "节点抽检",
+                    Some(I::ArrowsClockwiseDuotone),
+                    Message::ProbeActiveHealth,
+                    false,
+                    true,
+                ))
+                .child(chip(
+                    s,
                     "一键检测",
                     Some(I::ShieldCheckDuotone),
                     Message::RunEnvCheck,

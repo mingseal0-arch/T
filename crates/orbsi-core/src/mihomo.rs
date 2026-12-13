@@ -1093,6 +1093,30 @@ impl ProxyEngine {
         }
     }
 
+    /// Runs 3 rapid delay probes against the currently active node to measure packet loss & jitter.
+    pub async fn probe_active_node_health(&self, node_name: &str) -> Result<String, String> {
+        let sess = self.active_session().await.ok_or("未连接到代理")?;
+        let mut rtts: Vec<u32> = Vec::new();
+        let rounds = 3usize;
+        for _ in 0..rounds {
+            match probe_node_delay(&self.http, &sess.controller_addr, &sess.controller_secret, node_name).await {
+                DelayResult::Ok(ms) => rtts.push(ms),
+                DelayResult::Err(_) => {}
+            }
+        }
+        let ok = rtts.len();
+        let loss_pct = ((rounds - ok) * 100) / rounds;
+        if rtts.is_empty() {
+            return Ok(format!("{node_name}：丢包率 100%（3 次探测均超时）"));
+        }
+        let min_ms = *rtts.iter().min().unwrap_or(&0);
+        let max_ms = *rtts.iter().max().unwrap_or(&0);
+        let avg_ms = rtts.iter().map(|&v| v as u64).sum::<u64>() / ok as u64;
+        Ok(format!(
+            "{node_name}：丢包 {loss_pct}% | 延迟 min={min_ms}ms avg={avg_ms}ms max={max_ms}ms"
+        ))
+    }
+
     async fn measure_delays_against(
         &self, addr: &str, secret: &str, nodes: &[NodeItem],
         first: usize, mut progress: impl FnMut(Vec<(usize, DelayResult)>),

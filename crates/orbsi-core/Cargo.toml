@@ -3,7 +3,7 @@ name = "orbsi-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Orbsi proxy engine: Mihomo TUN lifecycle, subscription parser, and owner-scoped helper IPC"
+description = "T proxy engine: sing-box TUN lifecycle, subscription parser, and owner-scoped helper IPC"
 
 [dependencies]
 base64 = "0.22"

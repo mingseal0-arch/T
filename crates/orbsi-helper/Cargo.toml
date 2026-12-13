@@ -3,7 +3,7 @@ name = "orbsi-helper"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "T LocalSystem Windows service that manages the Mihomo TUN core with zero system proxy writes"
+description = "T LocalSystem Windows service that manages the sing-box TUN core with zero system proxy writes"
 
 [[bin]]
 name = "T-helper"

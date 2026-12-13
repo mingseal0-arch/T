@@ -110,6 +110,84 @@ pub fn run_environment_conflict_check() -> EnvironmentCheckReport {
     report
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct LiveProbeReport {
+    pub rtt_ms: Option<u64>,
+    pub exit_ip: Option<String>,
+    pub exit_loc: Option<String>,
+    pub exit_colo: Option<String>,
+    pub tls_error: Option<String>,
+}
+
+impl LiveProbeReport {
+    pub fn format_line(&self) -> String {
+        if let Some(ref err) = self.tls_error {
+            return format!("实时连通性探测异常：{err}");
+        }
+        let rtt = self
+            .rtt_ms
+            .map(|ms| format!("{ms}ms"))
+            .unwrap_or_else(|| "未知".to_string());
+        match (&self.exit_ip, &self.exit_loc, &self.exit_colo) {
+            (Some(ip), Some(loc), Some(colo)) => {
+                format!("连通正常 (RTT={rtt}, 出口IP={ip}, 地区={loc}, PoP={colo})")
+            }
+            (Some(ip), _, _) => format!("连通正常 (RTT={rtt}, 出口IP={ip})"),
+            _ => format!("连通正常 (RTT={rtt})"),
+        }
+    }
+}
+
+/// Runs an active HTTPS connectivity, TLS certificate, and exit-IP trace probe.
+pub async fn run_live_connectivity_probe() -> LiveProbeReport {
+    let mut rep = LiveProbeReport::default();
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    else {
+        rep.tls_error = Some("初始化探测客户端失败".to_string());
+        return rep;
+    };
+
+    let t0 = std::time::Instant::now();
+    match client.get("https://www.gstatic.com/generate_204").send().await {
+        Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 204 => {
+            rep.rtt_ms = Some(t0.elapsed().as_millis() as u64);
+        }
+        Ok(resp) => {
+            rep.tls_error = Some(format!("HTTP 状态异常 ({})", resp.status()));
+            return rep;
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.to_ascii_lowercase().contains("certificate")
+                || msg.to_ascii_lowercase().contains("tls")
+                || msg.to_ascii_lowercase().contains("ssl")
+            {
+                rep.tls_error = Some("TLS 握手或证书校验失败（可能存在中间人/杀软加密扫描拦截）".to_string());
+            } else {
+                rep.tls_error = Some(format!("网络不可达 ({})", e.without_url()));
+            }
+            return rep;
+        }
+    }
+
+    if let Ok(resp) = client.get("https://1.1.1.1/cdn-cgi/trace").send().await {
+        if let Ok(body) = resp.text().await {
+            for line in body.lines() {
+                if let Some(ip) = line.strip_prefix("ip=") {
+                    rep.exit_ip = Some(ip.trim().to_string());
+                } else if let Some(loc) = line.strip_prefix("loc=") {
+                    rep.exit_loc = Some(loc.trim().to_string());
+                } else if let Some(colo) = line.strip_prefix("colo=") {
+                    rep.exit_colo = Some(colo.trim().to_string());
+                }
+            }
+        }
+    }
+    rep
+}
+
 #[cfg(windows)]
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

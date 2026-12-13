@@ -245,6 +245,9 @@ pub enum Message {
     ToggleDnsStrategy,
     ToggleTcpConcurrent,
     RunEnvCheck,
+    LiveProbeDone(orbsi_core::env_check::LiveProbeReport),
+    ProbeActiveHealth,
+    ActiveHealthDone(Result<String, String>),
     EmergencyNetworkReset,
     ExportDiagnostics,
     OpenSettingsModal(SettingsModal),
@@ -1768,11 +1771,47 @@ impl OrbsiApp {
             Message::RunEnvCheck => {
                 let rep = orbsi_core::env_check::run_environment_conflict_check();
                 if rep.warnings.is_empty() {
-                    self.banner_msg = Some((false, "环境冲突体检通过：未发现明显冲突".to_string()));
+                    self.banner_msg = Some((false, "本地环境体检通过，正在探测实时连通性与出口 IP…".to_string()));
                 } else {
-                    self.banner_msg = Some((true, format!("环境体检发现 {} 项提示：{}", rep.warnings.len(), rep.warnings.join("；"))));
+                    self.banner_msg = Some((true, format!("环境体检发现 {} 项提示：{}（正在探测实时连通性…）", rep.warnings.len(), rep.warnings.join("；"))));
+                }
+                self.perform(
+                    async move {
+                        let live = orbsi_core::env_check::run_live_connectivity_probe().await;
+                        Message::LiveProbeDone(live)
+                    },
+                    |m| m,
+                );
+            }
+            Message::LiveProbeDone(live) => {
+                let is_err = live.tls_error.is_some();
+                let line = live.format_line();
+                if let Some((prev_err, prev_msg)) = &self.banner_msg {
+                    let combined_err = *prev_err || is_err;
+                    self.banner_msg = Some((combined_err, format!("{prev_msg} | {line}")));
+                } else {
+                    self.banner_msg = Some((is_err, line));
                 }
             }
+            Message::ProbeActiveHealth => {
+                let Some(node) = self.settings.selected_node.clone() else {
+                    self.banner_msg = Some((true, "请先选择一个节点".to_string()));
+                    return;
+                };
+                let engine = self.engine.clone();
+                self.banner_msg = Some((false, format!("正在对 {node} 进行 3 次丢包与抖动抽检…")));
+                self.perform(
+                    async move { engine.probe_active_node_health(&node).await },
+                    Message::ActiveHealthDone,
+                );
+            }
+            Message::ActiveHealthDone(res) => match res {
+                Ok(summary) => {
+                    let is_err = summary.contains("100%");
+                    self.banner_msg = Some((is_err, summary));
+                }
+                Err(e) => self.banner_msg = Some((true, e)),
+            },
             Message::EmergencyNetworkReset => {
                 self.kill_switch_engaged = false;
                 let summary = orbsi_core::win_net::emergency_network_reset();
@@ -2285,7 +2324,7 @@ impl OrbsiApp {
                         self.banner_msg = Some((true, fw_msg));
                     }
                     self.conn = ConnState::Error(
-                        "Mihomo 内核意外退出，已清理并释放 TUN 网卡".to_string(),
+                        "sing-box 内核意外退出，已清理并释放 TUN 网卡".to_string(),
                     );
                     self.speed_down_bps = 0;
                     self.speed_up_bps = 0;

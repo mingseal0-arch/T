@@ -1,43 +1,40 @@
-; Orbsi Windows Installer (Inno Setup 6, lzma2/ultra64 solid compression)
-; Built via scripts/package-release.ps1:
-;   ISCC /DAppVersion=0.1.0 /DSourceDir=..\dist\Orbsi /DOutputDir=..\dist installer\Orbsi.iss
+; T Windows Installer (Inno Setup 6, lzma2/ultra64 solid compression)
+; Built via CI:
+;   ISCC /DAppVersion=0.2.2 /DSourceDir=..\dist\T /DOutputDir=..\dist installer\T.iss
 ;
 ; Upgrading installs over the existing folder using the same AppId while leaving
-; %LOCALAPPDATA%\Orbsi user settings and subscriptions untouched.
+; %LOCALAPPDATA%\T user settings and subscriptions untouched.
 
 #ifndef AppVersion
   #error Pass /DAppVersion=x.y.z
 #endif
 #ifndef SourceDir
-  #define SourceDir "..\dist\Orbsi"
+  #define SourceDir "..\dist\T"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\dist"
 #endif
 
-#define AppName "Orbsi"
-#define AppExe "orbsi.exe"
+#define AppName "T"
+#define AppExe "T.exe"
 #define AppGuid "8F3C9A1E-6D4B-4E2A-9B7F-3C5E8A1D4B20"
-#define ProjectUrl "https://github.com/LingCore/Orbsi"
+#define ProjectUrl "https://github.com/mingseal0-arch/T"
 
 [Setup]
-; Never change AppId: in-app updater and upgrades locate existing installs via this GUID.
 AppId={{{#AppGuid}}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
-AppPublisher=LingCore
+AppPublisher=T
 AppPublisherURL={#ProjectUrl}
 AppSupportURL={#ProjectUrl}
 AppUpdatesURL={#ProjectUrl}/releases
-AppCopyright=Copyright (C) 2026 LingCore
+AppCopyright=Copyright (C) 2026 T Contributors
 VersionInfoVersion={#AppVersion}
 VersionInfoProductName={#AppName}
 VersionInfoDescription={#AppName} Setup
-VersionInfoCompany=LingCore
+VersionInfoCompany=T
 
-; Supports both per-user (no UAC needed) and all-users installs; in-app updater passes
-; /CURRENTUSER or /ALLUSERS silently matching how this copy was originally installed.
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog commandline
 #if Ver >= EncodeVer(6, 7, 0)
@@ -68,7 +65,7 @@ ShowLanguageDialog=no
 LanguageDetectionMethod=uilanguage
 
 OutputDir={#OutputDir}
-OutputBaseFilename=Orbsi-{#AppVersion}-x64-setup
+OutputBaseFilename=T-{#AppVersion}-x64-setup
 Compression=lzma2/ultra64
 SolidCompression=yes
 LZMAUseSeparateProcess=yes
@@ -78,10 +75,10 @@ Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
-chinesesimplified.RemoveUserData=是否同时删除 Orbsi 的本地设置和订阅配置（%LOCALAPPDATA%\Orbsi）？%n%n如果之后还会重新安装 Orbsi，建议选择“否”予以保留。
-english.RemoveUserData=Also delete Orbsi local settings and subscriptions (%LOCALAPPDATA%\Orbsi)?%n%nChoose No if you plan to reinstall Orbsi later.
-chinesesimplified.LaunchApp=启动 Orbsi
-english.LaunchApp=Launch Orbsi
+chinesesimplified.RemoveUserData=是否同时删除 T 的本地设置和订阅配置（%LOCALAPPDATA%\T）？%n%n如果之后还会重新安装 T，建议选择“否”予以保留。
+english.RemoveUserData=Also delete T local settings and subscriptions (%LOCALAPPDATA%\T)?%n%nChoose No if you plan to reinstall T later.
+chinesesimplified.LaunchApp=启动 T
+english.LaunchApp=Launch T
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -94,13 +91,11 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Run]
-; Interactive install: optional Launch checkbox ticked by default
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent runasoriginaluser
-; Silent in-app upgrade: automatically relaunch Orbsi with normal user rights
 Filename: "{app}\{#AppExe}"; Flags: nowait skipifnotsilent runasoriginaluser
 
 [Code]
-procedure StopRunningOrbsi(const Dir: string);
+procedure StopRunningT(const Dir: string);
 var
   ExePath: string;
   ResultCode: Integer;
@@ -110,15 +105,15 @@ begin
   begin
     Exec(ExePath, '--quit', Dir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
-  // Stop TUN helper service if installed so mihomo.exe / orbsi-helper.exe release cleanly
-  Exec(ExpandConstant('{sys}\sc.exe'), 'stop OrbsiTunHelper', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Stop TUN helper service if installed so sing-box.exe / T-helper.exe release cleanly
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop TTunHelper', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(400);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
-  StopRunningOrbsi(ExpandConstant('{app}'));
+  StopRunningT(ExpandConstant('{app}'));
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -128,18 +123,18 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
-    StopRunningOrbsi(ExpandConstant('{app}'));
-    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Orbsi');
+    StopRunningT(ExpandConstant('{app}'));
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'T');
     if IsAdminInstallMode then
     begin
-      Exec(ExpandConstant('{sys}\sc.exe'), 'delete OrbsiTunHelper', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Exec(ExpandConstant('{sys}\sc.exe'), 'delete TTunHelper', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     end;
   end
   else if CurUninstallStep = usPostUninstall then
   begin
     if not UninstallSilent then
     begin
-      DataDir := ExpandConstant('{localappdata}\Orbsi');
+      DataDir := ExpandConstant('{localappdata}\T');
       if DirExists(DataDir) then
       begin
         if MsgBox(CustomMessage('RemoveUserData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then

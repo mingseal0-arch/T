@@ -394,12 +394,11 @@ fn mihomo_proxy_to_singbox(
     };
 
     let node = NodeItem {
+        region_code: crate::parser::infer_region_code(&name),
         name,
         protocol: proto_label.to_string(),
-        region_code: String::new(),
-        server,
-        port,
         delay_ms: None,
+        delay_error: None,
     };
     Some((JsonValue::Object(ob), node))
 }

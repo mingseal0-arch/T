@@ -118,15 +118,25 @@ pub fn build_singbox_runtime_config(
         }));
     }
 
+    let custom_direct = opts
+        .override_dns
+        .then(|| opts.direct_dns.first().map(String::as_str))
+        .flatten();
+    let custom_proxy = opts
+        .override_dns
+        .then(|| opts.proxy_dns.first().map(String::as_str))
+        .flatten()
+        .or_else(|| opts.anti_dns_leak.then_some("tcp://1.1.1.1"));
+
     let (direct_dns_server, direct_needs_bootstrap) = build_singbox_dns_server(
         "dns-direct",
-        opts.direct_dns.first().map(String::as_str),
+        custom_direct,
         None,
         Some("dns-local"),
     );
     let (proxy_dns_server, _) = build_singbox_dns_server(
         "dns-proxy",
-        opts.proxy_dns.first().map(String::as_str),
+        custom_proxy,
         Some(&primary_group),
         Some("dns-direct"),
     );
@@ -221,7 +231,6 @@ pub fn build_singbox_runtime_config(
     let mut route_rules: Vec<JsonValue> = vec![
         json!({ "action": "sniff", "timeout": "100ms" }),
         json!({ "protocol": "dns", "action": "hijack-dns" }),
-        json!({ "ip_is_private": true, "outbound": "direct" }),
     ];
 
     if opts.anti_webrtc {
@@ -230,20 +239,42 @@ pub fn build_singbox_runtime_config(
             "port": [3478, 5349, 19302, 19303, 19304, 19305],
             "action": "reject"
         }));
+        route_rules.push(json!({
+            "network": "udp",
+            "domain_keyword": ["stun", "turn"],
+            "action": "reject"
+        }));
     }
     if opts.anti_dns_leak {
         route_rules.push(json!({
             "port": [853],
             "action": "reject"
         }));
+        let doh_domains = [
+            "dns.google",
+            "dns.google.com",
+            "cloudflare-dns.com",
+            "mozilla.cloudflare-dns.com",
+            "dns.quad9.net",
+            "doh.opendns.com",
+        ];
         route_rules.push(json!({
-            "domain": [
-                "dns.google",
-                "dns.google.com",
-                "cloudflare-dns.com",
-                "mozilla.cloudflare-dns.com",
-                "dns.quad9.net",
-                "doh.opendns.com"
+            "network": "udp",
+            "port": [443],
+            "domain": doh_domains,
+            "action": "reject"
+        }));
+        route_rules.push(json!({
+            "domain": doh_domains,
+            "outbound": primary_group
+        }));
+        route_rules.push(json!({
+            "ip_cidr": [
+                "8.8.8.8/32",
+                "8.8.4.4/32",
+                "1.1.1.1/32",
+                "1.0.0.1/32",
+                "9.9.9.9/32"
             ],
             "outbound": primary_group
         }));
@@ -267,13 +298,17 @@ pub fn build_singbox_runtime_config(
         "clash_mode": "direct",
         "outbound": "direct"
     }));
+
+    // User-pinned direct/proxy rules take precedence over ip_is_private and global mode.
+    append_user_route_rules(&mut route_rules, &opts.direct_rules, "direct");
+    append_user_route_rules(&mut route_rules, &opts.proxy_rules, &primary_group);
+
+    // Keep private/LAN traffic direct even in Global mode (unless overridden by user proxy_rules above).
+    route_rules.push(json!({ "ip_is_private": true, "outbound": "direct" }));
     route_rules.push(json!({
         "clash_mode": "global",
         "outbound": primary_group
     }));
-
-    append_user_route_rules(&mut route_rules, &opts.direct_rules, "direct");
-    append_user_route_rules(&mut route_rules, &opts.proxy_rules, &primary_group);
 
     let mut rule_sets: Vec<JsonValue> = Vec::new();
     if use_srs {
@@ -305,11 +340,12 @@ pub fn build_singbox_runtime_config(
 
     let skip_fc00_for_fakeip = opts.ipv6 && opts.dns_strategy == DnsStrategy::FakeIp;
     let mut emitted_ads_srs = false;
-    let mut emitted_cn_srs = false;
+    let mut emitted_cn_domain_srs = false;
+    let mut emitted_cn_ip_srs = false;
     // Translate user global-rules.yaml (when use_global_rules) or subscription rules (when disabled)
     if opts.use_global_rules {
         if let Some(ref global_yaml) = opts.global_rules_yaml {
-            let (ads, cn) = append_clash_rules_yaml(
+            let (ads, cn_dom, cn_ip) = append_clash_rules_yaml(
                 &mut route_rules,
                 global_yaml,
                 &primary_group,
@@ -317,14 +353,15 @@ pub fn build_singbox_runtime_config(
                 use_srs,
             );
             emitted_ads_srs = ads;
-            emitted_cn_srs = cn;
+            emitted_cn_domain_srs = cn_dom;
+            emitted_cn_ip_srs = cn_ip;
         }
     } else if let Some(sub_rules) = map.get("rules").and_then(YamlValue::as_sequence) {
         let lines: Vec<String> = sub_rules
             .iter()
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect();
-        let (ads, cn) = append_clash_rule_lines(
+        let (ads, cn_dom, cn_ip) = append_clash_rule_lines(
             &mut route_rules,
             &lines,
             &primary_group,
@@ -332,7 +369,8 @@ pub fn build_singbox_runtime_config(
             use_srs,
         );
         emitted_ads_srs = ads;
-        emitted_cn_srs = cn;
+        emitted_cn_domain_srs = cn_dom;
+        emitted_cn_ip_srs = cn_ip;
     }
 
     if use_srs {
@@ -342,9 +380,16 @@ pub fn build_singbox_runtime_config(
                 "action": "reject"
             }));
         }
-        if !emitted_cn_srs {
+        let mut missing_cn: Vec<&str> = Vec::new();
+        if !emitted_cn_domain_srs {
+            missing_cn.push("geosite-cn");
+        }
+        if !emitted_cn_ip_srs {
+            missing_cn.push("geoip-cn");
+        }
+        if !missing_cn.is_empty() {
             route_rules.push(json!({
-                "rule_set": ["geosite-cn", "geoip-cn"],
+                "rule_set": missing_cn,
                 "outbound": "direct"
             }));
         }
@@ -719,12 +764,12 @@ fn append_clash_rules_yaml(
     proxy_tag: &str,
     skip_fc00_for_fakeip: bool,
     use_srs: bool,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let Ok(val) = serde_yaml_ng::from_str::<YamlValue>(yaml) else {
-        return (false, false);
+        return (false, false, false);
     };
     let Some(rules) = val.get("rules").and_then(YamlValue::as_sequence) else {
-        return (false, false);
+        return (false, false, false);
     };
     let lines: Vec<String> = rules
         .iter()
@@ -739,9 +784,10 @@ fn append_clash_rule_lines(
     proxy_tag: &str,
     skip_fc00_for_fakeip: bool,
     use_srs: bool,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let mut emitted_ads = false;
-    let mut emitted_cn = false;
+    let mut emitted_cn_domain = false;
+    let mut emitted_cn_ip = false;
     for line in lines {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -788,18 +834,27 @@ fn append_clash_rule_lines(
                 rule.insert("ip_cidr".into(), json!([cidr]));
             }
             "RULE-SET" => {
-                if !use_srs {
+                if pattern.eq_ignore_ascii_case("icloud") {
+                    rule.insert(
+                        "domain_suffix".into(),
+                        json!(["icloud.com", "icloud-content.com", "apple-cloudkit.com"]),
+                    );
+                } else if pattern.eq_ignore_ascii_case("apple_cn") {
+                    rule.insert(
+                        "domain_suffix".into(),
+                        json!(["apple.com.cn", "aaplimg.com", "cdn-apple.com", "mzstatic.com"]),
+                    );
+                } else if !use_srs {
                     continue;
-                }
-                if pattern.eq_ignore_ascii_case("ads") {
+                } else if pattern.eq_ignore_ascii_case("ads") {
                     rule.insert("rule_set".into(), json!(["geosite-ads"]));
                     emitted_ads = true;
                 } else if pattern.eq_ignore_ascii_case("cn_domain") {
                     rule.insert("rule_set".into(), json!(["geosite-cn"]));
-                    emitted_cn = true;
+                    emitted_cn_domain = true;
                 } else if pattern.eq_ignore_ascii_case("cn_ip") {
                     rule.insert("rule_set".into(), json!(["geoip-cn"]));
-                    emitted_cn = true;
+                    emitted_cn_ip = true;
                 } else {
                     continue;
                 }
@@ -807,7 +862,7 @@ fn append_clash_rule_lines(
             "GEOIP" => {
                 if use_srs && pattern.eq_ignore_ascii_case("CN") {
                     rule.insert("rule_set".into(), json!(["geoip-cn"]));
-                    emitted_cn = true;
+                    emitted_cn_ip = true;
                 } else {
                     continue;
                 }
@@ -815,7 +870,7 @@ fn append_clash_rule_lines(
             "GEOSITE" => {
                 if use_srs && pattern.eq_ignore_ascii_case("CN") {
                     rule.insert("rule_set".into(), json!(["geosite-cn"]));
-                    emitted_cn = true;
+                    emitted_cn_domain = true;
                 } else if use_srs && pattern.eq_ignore_ascii_case("CATEGORY-ADS-ALL") {
                     rule.insert("rule_set".into(), json!(["geosite-ads"]));
                     emitted_ads = true;
@@ -843,7 +898,7 @@ fn append_clash_rule_lines(
         }
         out.push(JsonValue::Object(rule));
     }
-    (emitted_ads, emitted_cn)
+    (emitted_ads, emitted_cn_domain, emitted_cn_ip)
 }
 
 /// Translates Clash `AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claude.ai)),REJECT`
@@ -905,6 +960,12 @@ fn parse_clash_and_rule(rest: &str, proxy_tag: &str) -> Option<JsonValue> {
                         }
                         "PROCESS-NAME" => {
                             m.insert("process_name".into(), json!([v]));
+                        }
+                        "RULE-SET" if v.eq_ignore_ascii_case("anthropic") => {
+                            m.insert(
+                                "domain_suffix".into(),
+                                json!(["anthropic.com", "claude.ai", "claude.com"]),
+                            );
                         }
                         _ => return None,
                     }
@@ -1539,6 +1600,72 @@ proxies:
         assert_eq!(parsed["route"]["rule_set"].as_array().map(|a| a.len()), Some(3));
         assert_eq!(parsed["dns"]["rules"][0]["query_type"][0].as_str(), Some("AAAA"));
         assert_eq!(parsed["dns"]["rules"][0]["action"].as_str(), Some("predefined"));
+    }
+
+    #[test]
+    fn override_dns_and_anti_dns_leak_control_dns_servers_and_private_ip_order() {
+        let yaml = r#"
+proxies:
+  - { name: n1, type: trojan, server: 2.2.2.2, port: 443, password: pw }
+"#;
+        // 1. override_dns=false ignores custom direct_dns/proxy_dns and keeps dhcp defaults
+        let opts_off = RuntimeConfigOptions {
+            controller_addr: "127.0.0.1:19092".into(),
+            controller_secret: "sec".into(),
+            tun_enable: true,
+            override_dns: false,
+            direct_dns: vec!["223.5.5.5".into()],
+            proxy_dns: vec!["https://dns.google/dns-query".into()],
+            proxy_rules: vec!["10.8.0.0/16".into()],
+            ..Default::default()
+        };
+        let res_off = build_singbox_runtime_config(yaml, &opts_off).unwrap();
+        let parsed_off: JsonValue = serde_json::from_str(&res_off.json).unwrap();
+        assert_eq!(parsed_off["dns"]["servers"][0]["type"].as_str(), Some("dhcp"));
+        assert_eq!(parsed_off["dns"]["servers"][1]["type"].as_str(), Some("dhcp"));
+        // User proxy_rules must precede ip_is_private so private-IP proxy overrides work.
+        let rules_off = parsed_off["route"]["rules"].as_array().unwrap();
+        let user_pos = rules_off
+            .iter()
+            .position(|r| r.get("ip_cidr").and_then(|v| v.as_array()).is_some_and(|a| a.iter().any(|x| x == "10.8.0.0/16")))
+            .expect("user proxy rule present");
+        let priv_pos = rules_off
+            .iter()
+            .position(|r| r.get("ip_is_private").and_then(|v| v.as_bool()) == Some(true))
+            .expect("ip_is_private rule present");
+        assert!(user_pos < priv_pos);
+
+        // 2. anti_dns_leak=true with no custom proxy_dns routes dns-proxy via proxy tunnel
+        let opts_leak = RuntimeConfigOptions {
+            controller_addr: "127.0.0.1:19092".into(),
+            controller_secret: "sec".into(),
+            tun_enable: true,
+            anti_dns_leak: true,
+            anti_webrtc: true,
+            ..Default::default()
+        };
+        let res_leak = build_singbox_runtime_config(yaml, &opts_leak).unwrap();
+        let parsed_leak: JsonValue = serde_json::from_str(&res_leak.json).unwrap();
+        assert_eq!(parsed_leak["dns"]["servers"][0]["type"].as_str(), Some("tcp"));
+        assert_eq!(parsed_leak["dns"]["servers"][0]["detour"].as_str(), Some("PROXY"));
+
+        // 3. override_dns=true applies custom direct_dns and proxy_dns
+        let opts_on = RuntimeConfigOptions {
+            controller_addr: "127.0.0.1:19092".into(),
+            controller_secret: "sec".into(),
+            tun_enable: true,
+            override_dns: true,
+            direct_dns: vec!["223.5.5.5".into()],
+            proxy_dns: vec!["tls://8.8.8.8".into()],
+            ..Default::default()
+        };
+        let res_on = build_singbox_runtime_config(yaml, &opts_on).unwrap();
+        let parsed_on: JsonValue = serde_json::from_str(&res_on.json).unwrap();
+        assert_eq!(parsed_on["dns"]["servers"][0]["type"].as_str(), Some("tls"));
+        assert_eq!(parsed_on["dns"]["servers"][0]["server"].as_str(), Some("8.8.8.8"));
+        assert_eq!(parsed_on["dns"]["servers"][0]["detour"].as_str(), Some("PROXY"));
+        assert_eq!(parsed_on["dns"]["servers"][1]["type"].as_str(), Some("udp"));
+        assert_eq!(parsed_on["dns"]["servers"][1]["server"].as_str(), Some("223.5.5.5"));
     }
 
     #[test]

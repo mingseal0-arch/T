@@ -967,6 +967,7 @@ impl ProxyEngine {
             override_dns: settings.override_dns,
             ipv6: settings.ipv6,
             tun_enable: false,
+            dns_strategy: crate::config::DnsStrategy::RedirHost,
             selected_node: None,
             global_rules_yaml: None,
             direct_dns: settings.direct_dns.clone(),
@@ -1984,7 +1985,7 @@ fn resolve_active_log_path(paths: &AppPaths) -> PathBuf {
     primary
 }
 
-/// Reads recent DNS / routing log lines from the active runtime log file.
+/// Reads recent sanitized kernel warning/error/diagnostic log lines from the active runtime log file.
 pub fn read_recent_dns_logs(paths: &AppPaths) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
     let log_path = resolve_active_log_path(paths);
@@ -2000,16 +2001,47 @@ pub fn read_recent_dns_logs(paths: &AppPaths) -> Vec<String> {
         return Vec::new();
     }
     let text = String::from_utf8_lossy(&buf);
-    let mut lines: Vec<String> = text
+    let raw = if start == 0 {
+        &*text
+    } else {
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    };
+    let mut lines: Vec<String> = raw
         .lines()
-        .filter(|l| {
-            let low = l.to_ascii_lowercase();
-            low.contains("dns") || low.contains("resolve") || low.contains("nameserver") || low.contains("match")
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let cleaned = strip_mihomo_time_prefix(l);
+            let low = cleaned.to_ascii_lowercase();
+            if [
+                "://",
+                "password",
+                "uuid",
+                "token",
+                "secret",
+                "authorization",
+                "short-id",
+                "short_id",
+                "private-key",
+                "private_key",
+                "public-key",
+                "public_key",
+                "bearer ",
+                "subscription-userinfo",
+                "api-key",
+                "api_key",
+            ]
+            .iter()
+            .any(|k| low.contains(k))
+            {
+                "内核日志条目（敏感信息已隐藏）".to_string()
+            } else {
+                format_compact_log_line(cleaned)
+            }
         })
-        .map(|l| format_compact_log_line(strip_mihomo_time_prefix(l)))
         .collect();
-    if lines.len() > 60 {
-        lines.drain(0..lines.len() - 60);
+    if lines.len() > 40 {
+        lines.drain(0..lines.len() - 40);
     }
     lines.reverse();
     lines

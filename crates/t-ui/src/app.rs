@@ -150,6 +150,7 @@ pub enum Message {
     ConnectDone {
         gen_id: u64,
         result: Result<String, String>,
+        reengaged_ks: bool,
     },
     ActiveNodeProbeDone {
         gen_id: u64,
@@ -221,9 +222,6 @@ pub enum Message {
     ConnHistoryQueryChanged(String),
     ClearConnHistory,
     CycleConnSort,
-    DnsQueryInputChanged(String),
-    RunDnsQuery,
-    DnsQueryDone(Result<Vec<String>, String>),
     ProcessInputChanged(String),
     AddProcessRule { direct: bool, name: Option<String> },
     RemoveProcessRule { direct: bool, name: String },
@@ -417,8 +415,6 @@ pub struct TApp {
     pub(super) connection_history: Vec<ConnectionHistoryItem>,
     pub(super) conn_history_query: String,
     pub(super) conn_sort: ConnSort,
-    pub(super) dns_query_draft: String,
-    pub(super) dns_query_result: Option<String>,
     pub(super) dns_logs: Vec<String>,
     pub(super) process_rule_draft: String,
     pub(super) kill_switch_engaged: bool,
@@ -523,8 +519,6 @@ impl TApp {
             connection_history: Vec::new(),
             conn_history_query: String::new(),
             conn_sort: ConnSort::Traffic,
-            dns_query_draft: String::new(),
-            dns_query_result: None,
             dns_logs: Vec::new(),
             process_rule_draft: String::new(),
             kill_switch_engaged: false,
@@ -984,7 +978,11 @@ impl TApp {
                 self.start_connect_internal(raw_yaml, false)
             }
 
-            Message::ConnectDone { gen_id, result } => {
+            Message::ConnectDone {
+                gen_id,
+                result,
+                reengaged_ks,
+            } => {
                 // Discard stale async connect results (e.g. user clicked cancel or switched profile mid-connect)
                 if gen_id != self.connect_gen {
                     return;
@@ -1012,6 +1010,9 @@ impl TApp {
                     }
                     Err(err) => {
                         self.helper_state = query_helper_state();
+                        if reengaged_ks && self.settings.kill_switch {
+                            self.kill_switch_engaged = true;
+                        }
                         self.banner_msg = Some((true, err.clone()));
                         self.conn = ConnState::Error(err);
                         if let Some(name) = self.node_switch.queued.take() {
@@ -1409,25 +1410,22 @@ impl TApp {
                 let active = self.settings.active_profile_id.as_ref() == Some(&task.id);
                 if active && self.refresh_busy() { return; }
                 let Ok(mut import) = result else { return self.defer_refresh(&task) };
+                let raw_before = self.active_raw_yaml.clone();
                 if active {
                     // Preserve a selection made while the download was running.
                     if let Some(name) = self.settings.selected_node.as_ref()
                         && import.profile.nodes.iter().any(|node| &node.name == name) {
                         import.profile.selected = Some(name.clone());
                     }
-                    if self.is_connected() && self.active_raw_yaml.as_ref() != Some(&import.profile.raw) {
-                        let engine = self.engine.clone();
-                        let mut settings = self.settings.clone();
-                        settings.selected_node = import.profile.selected.clone();
-                        let raw = import.profile.raw.clone();
-                        let operation = engine.current_operation();
-                        let generation = self.connect_gen;
-                        self.applying_providers = true;
-                        return self.perform(async move { engine.reload_providers(operation, &raw, &settings).await },
-                            move |result| Message::RefreshApplied(generation, task, import, result));
-                    }
                 }
                 self.publish_scheduled(task, import);
+                // sing-box does not support hot-reloading outbounds via Clash API; when the active
+                // profile changed while connected, reconnect silently (no UAC) so nodes stay in sync.
+                if active && self.is_connected() && self.active_raw_yaml != raw_before {
+                    if let Some(raw) = self.active_raw_yaml.clone() {
+                        self.start_connect_internal(raw, false);
+                    }
+                }
             }
             Message::RefreshApplied(generation, task, import, result) => {
                 if generation != self.connect_gen || self.quitting { return; }
@@ -1642,35 +1640,6 @@ impl TApp {
             }
             Message::CycleConnSort => {
                 self.conn_sort = self.conn_sort.next();
-            }
-            Message::DnsQueryInputChanged(v) => {
-                if v.trim().is_empty() {
-                    self.dns_query_result = None;
-                }
-                self.dns_query_draft = v;
-            }
-            Message::RunDnsQuery => {
-                if !self.is_connected() {
-                    self.dns_query_result = Some("请先开启 TUN 连接后再测试 DNS 解析".to_string());
-                    return;
-                }
-                let domain = self.dns_query_draft.trim().to_string();
-                if domain.is_empty() {
-                    self.dns_query_result = Some("请输入要查询的域名".to_string());
-                    return;
-                }
-                let engine = self.engine.clone();
-                self.dns_query_result = Some("正在查询…".to_string());
-                self.perform(
-                    async move { engine.query_dns(&domain).await },
-                    Message::DnsQueryDone,
-                );
-            }
-            Message::DnsQueryDone(res) => {
-                self.dns_query_result = Some(match res {
-                    Ok(ips) => format!("解析结果：{}", ips.join(", ")),
-                    Err(e) => e,
-                });
             }
             Message::ProcessInputChanged(v) => {
                 self.process_rule_draft = v;
@@ -2546,6 +2515,7 @@ impl TApp {
         self.total_up_bytes = 0;
 
         let disengage_ks = std::mem::take(&mut self.kill_switch_engaged);
+        let keep_ks_on_fail = disengage_ks && self.settings.kill_switch;
         let engine = self.engine.clone();
         let settings = self.settings.clone();
         let operation = engine.reserve_tun_operation();
@@ -2554,12 +2524,25 @@ impl TApp {
                 if disengage_ks {
                     let _ = engine.set_helper_killswitch(false).await;
                 }
-                engine
+                let res = engine
                     .start_reserved_tun(operation, &raw_yaml, &settings, allow_uac)
                     .await
-                    .map(|s| s.core_version)
+                    .map(|s| s.core_version);
+                let reengaged_ks = if res.is_err()
+                    && keep_ks_on_fail
+                    && engine.current_operation() == operation
+                {
+                    engine.set_helper_killswitch(true).await.is_ok()
+                } else {
+                    false
+                };
+                (res, reengaged_ks)
             },
-            move |result| Message::ConnectDone { gen_id, result },
+            move |(result, reengaged_ks)| Message::ConnectDone {
+                gen_id,
+                result,
+                reengaged_ks,
+            },
         )
     }
 
@@ -2736,7 +2719,7 @@ impl TApp {
         if import.staged.publish().is_err() {
             self.defer_refresh(&task);
             self.banner_msg = Some((true, "订阅更新未能保存，稍后重试".into()));
-            if !changed || !self.is_connected() { return; }
+            return;
         } else {
             if active { self.providers_due = import.profile.next_refresh; }
             if task.kind == RefreshKind::Subscription { self.subscription_retry.remove(&task.id); }

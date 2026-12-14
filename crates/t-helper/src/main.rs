@@ -491,14 +491,31 @@ mod win_service {
         }
 
         // Blocking kernel accept: 0 wakeups/sec at idle, woken instantly via loopback poke on stop.
+        let active_http_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        const MAX_CONCURRENT_HTTP_WORKERS: usize = 32;
         while !state.shutdown.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, peer_addr)) => {
                     if state.shutdown.load(Ordering::SeqCst) {
                         break;
                     }
+                    if active_http_workers.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_HTTP_WORKERS {
+                        active_http_workers.fetch_sub(1, Ordering::AcqRel);
+                        drop(stream);
+                        continue;
+                    }
                     let st = Arc::clone(&state);
-                    thread::spawn(move || handle_client(st, stream, peer_addr));
+                    let workers = Arc::clone(&active_http_workers);
+                    thread::spawn(move || {
+                        struct HttpWorkerGuard(Arc<std::sync::atomic::AtomicUsize>);
+                        impl Drop for HttpWorkerGuard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        let _guard = HttpWorkerGuard(workers);
+                        handle_client(st, stream, peer_addr);
+                    });
                 }
                 Err(_) => {
                     if state.shutdown.load(Ordering::SeqCst) {
@@ -1208,58 +1225,90 @@ mod win_service {
 
     /// Rejects sing-box JSON configs that attempt arbitrary filesystem access as SYSTEM
     /// (e.g. `log.output`, `external_ui`, `external_ui_download_url`, `tls.*_path`, `data_directory`,
-    /// local rule_set/geo paths, or non-loopback `external_controller`), and returns the validated JSON.
+    /// local rule_set/geo paths, or non-loopback `external_controller`), using case-insensitive key
+    /// matching (matching Go's `encoding/json` behavior) and returns re-serialized canonical JSON.
     fn validate_singbox_config_safety(cfg_path: &Path) -> Result<String, String> {
         let raw = fs::read_to_string(cfg_path)
             .map_err(|e| format!("读取 sing-box 配置失败: {e}"))?;
-        let val: serde_json::Value = serde_json::from_str(&raw)
-            .map_err(|e| format!("sing-box 配置 JSON 格式无效: {e}"))?;
+        validate_singbox_json_str(&raw)
+    }
 
-        if val.pointer("/log/output").is_some() {
-            return Err("安全策略拒绝在提权配置中指定 log.output".to_string());
+    fn validate_singbox_json_str(raw: &str) -> Result<String, String> {
+        let val: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|e| format!("sing-box 配置 JSON 格式无效: {e}"))?;
+        let Some(root) = val.as_object() else {
+            return Err("sing-box 配置根节点必须是 JSON 对象".to_string());
+        };
+
+        fn get_ci<'a>(
+            map: &'a serde_json::Map<String, serde_json::Value>,
+            key: &str,
+        ) -> Option<&'a serde_json::Value> {
+            map.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v)
         }
-        if val.pointer("/experimental/clash_api/external_ui").is_some()
-            || val.pointer("/experimental/clash_api/external_ui_download_url").is_some()
-        {
-            return Err("安全策略拒绝在提权配置中指定 external_ui".to_string());
-        }
-        if let Some(ctrl) = val
-            .pointer("/experimental/clash_api/external_controller")
-            .and_then(|v| v.as_str())
-        {
-            let trimmed = ctrl.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with("127.0.0.1:") {
-                return Err("安全策略仅允许 external_controller 绑定 127.0.0.1".to_string());
+
+        if let Some(log_obj) = get_ci(root, "log").and_then(|v| v.as_object()) {
+            if get_ci(log_obj, "output").is_some() {
+                return Err("安全策略拒绝在提权配置中指定 log.output".to_string());
             }
         }
-        if let Some(cache_p) = val
-            .pointer("/experimental/cache_file/path")
-            .and_then(|v| v.as_str())
-        {
-            let mut comps = Path::new(cache_p).components();
-            let single_normal = matches!(comps.next(), Some(std::path::Component::Normal(_)))
-                && comps.next().is_none()
-                && !cache_p.contains(['\\', '/', ':']);
-            if !single_normal {
-                return Err("安全策略仅允许 cache_file.path 使用当前目录下的简单文件名".to_string());
+        if let Some(exp_obj) = get_ci(root, "experimental").and_then(|v| v.as_object()) {
+            if let Some(clash_obj) = get_ci(exp_obj, "clash_api").and_then(|v| v.as_object()) {
+                if get_ci(clash_obj, "external_ui").is_some()
+                    || get_ci(clash_obj, "external_ui_download_url").is_some()
+                {
+                    return Err("安全策略拒绝在提权配置中指定 external_ui".to_string());
+                }
+                if let Some(ctrl) = get_ci(clash_obj, "external_controller").and_then(|v| v.as_str()) {
+                    let trimmed = ctrl.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with("127.0.0.1:") {
+                        return Err("安全策略仅允许 external_controller 绑定 127.0.0.1".to_string());
+                    }
+                }
+            }
+            if let Some(cache_obj) = get_ci(exp_obj, "cache_file").and_then(|v| v.as_object()) {
+                if let Some(cache_p) = get_ci(cache_obj, "path").and_then(|v| v.as_str()) {
+                    let mut comps = Path::new(cache_p).components();
+                    let single_normal = matches!(comps.next(), Some(std::path::Component::Normal(_)))
+                        && comps.next().is_none()
+                        && !cache_p.contains(['\\', '/', ':']);
+                    if !single_normal {
+                        return Err("安全策略仅允许 cache_file.path 使用当前目录下的简单文件名".to_string());
+                    }
+                }
             }
         }
-        if val.pointer("/route/geoip/path").is_some() || val.pointer("/route/geosite/path").is_some() {
-            return Err("安全策略拒绝在提权配置中指定自定义 geoip/geosite 路径".to_string());
-        }
-        if let Some(rule_sets) = val.pointer("/route/rule_set").and_then(|v| v.as_array()) {
-            for rs in rule_sets {
-                if rs.get("path").is_some() {
-                    return Err("安全策略拒绝在提权配置中使用本地 rule_set path".to_string());
+        if let Some(route_obj) = get_ci(root, "route").and_then(|v| v.as_object()) {
+            if get_ci(route_obj, "geoip")
+                .and_then(|v| v.as_object())
+                .is_some_and(|m| get_ci(m, "path").is_some())
+                || get_ci(route_obj, "geosite")
+                    .and_then(|v| v.as_object())
+                    .is_some_and(|m| get_ci(m, "path").is_some())
+            {
+                return Err("安全策略拒绝在提权配置中指定自定义 geoip/geosite 路径".to_string());
+            }
+            if let Some(rule_sets) = get_ci(route_obj, "rule_set").and_then(|v| v.as_array()) {
+                for rs in rule_sets {
+                    if rs.as_object().is_some_and(|m| get_ci(m, "path").is_some()) {
+                        return Err("安全策略拒绝在提权配置中使用本地 rule_set path".to_string());
+                    }
                 }
             }
         }
         fn check_no_arbitrary_file_keys(v: &serde_json::Value) -> Result<(), String> {
             match v {
                 serde_json::Value::Object(map) => {
+                    let mut seen_lower = std::collections::HashSet::with_capacity(map.len());
                     for (k, child) in map {
+                        let lower = k.to_ascii_lowercase();
+                        if !seen_lower.insert(lower.clone()) {
+                            return Err(format!("安全策略拒绝提权配置中存在重复键 {k}"));
+                        }
                         if matches!(
-                            k.as_str(),
+                            lower.as_str(),
                             "certificate_path"
                                 | "key_path"
                                 | "certificate_private_key_path"
@@ -1285,7 +1334,28 @@ mod win_service {
             Ok(())
         }
         check_no_arbitrary_file_keys(&val)?;
-        Ok(raw)
+        // Re-serialize the validated AST so duplicate keys or parser differentials cannot slip past.
+        serde_json::to_string(&val).map_err(|e| format!("序列化已校验配置失败: {e}"))
+    }
+
+    #[cfg(test)]
+    mod safety_tests {
+        use super::validate_singbox_json_str;
+
+        #[test]
+        fn rejects_case_insensitive_dangerous_keys_and_canonicalizes_output() {
+            assert!(validate_singbox_json_str(r#"{"Log":{"Output":"C:\\Windows\\evil.log"}}"#).is_err());
+            assert!(validate_singbox_json_str(r#"{"Experimental":{"Clash_API":{"External_UI":"C:\\ui"}}}"#).is_err());
+            assert!(validate_singbox_json_str(r#"{"experimental":{"clash_api":{"External_Controller":"0.0.0.0:9090"}}}"#).is_err());
+            assert!(validate_singbox_json_str(r#"{"Route":{"Rule_Set":[{"Type":"local","Path":"C:\\a.srs"}]}}"#).is_err());
+            assert!(validate_singbox_json_str(r#"{"outbounds":[{"tls":{"Certificate_Path":"C:\\cert.pem"}}]}"#).is_err());
+            assert!(validate_singbox_json_str(r#"{"log":{"level":"warn"},"Log":{"output":"C:\\evil.log"}}"#).is_err());
+            let ok = validate_singbox_json_str(
+                r#"{"log":{"level":"warn"},"experimental":{"clash_api":{"external_controller":"127.0.0.1:19090"}}}"#,
+            )
+            .expect("valid loopback config must pass");
+            assert!(ok.contains("127.0.0.1:19090"));
+        }
     }
 
     fn install_root_dir() -> PathBuf {

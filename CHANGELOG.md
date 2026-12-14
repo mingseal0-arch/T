@@ -1,3 +1,24 @@
+# T v0.3.2
+
+Windows x64 轻量级纯 TUN 网络代理客户端（System 协议栈 + DHCP 本地 DNS + 全面核验修复与安全加固版）。
+
+## v0.3.2 核心更新
+
+- **TUN 与 DNS 体验优化**：
+  - Windows 默认切换为 **`System` 系统协议栈 + 统一 1500 标准 MTU**，移除 `route_exclude_address` 中冲突的私网段，局域网流量由 `ip_is_private` 规则直连；
+  - 默认 DNS 全面切换为物理网卡 **`dhcp`**（零回环、支持内网域名），修复「覆写 DNS」开关未生效问题；开启「防 DNS 泄露」时自动经代理隧道解析海外 DNS；
+  - 延迟探测改用轻量 HTTP 204、协议嗅探超时优化至 `100ms`，未连接测速强制使用 RedirHost 避免生成冗余 Fake-IP 状态。
+- **规则、防泄露与安全加固**：
+  - 调整用户置顶直连/代理规则优先级至 `ip_is_private` 与全局模式之前，支持强制代理私网段；补全 `anti_webrtc`（`stun`/`turn`）与 `anti_dns_leak`（公网 DNS IP 与 DoH QUIC 阻断）；
+  - 分别跟踪 `geosite-cn` / `geoip-cn` 规则集状态，补充 `icloud`、`apple_cn` 及 `anthropic` QUIC 规则映射；
+  - 加固 `T-helper` 提权 JSON 校验：升级为全树大小写不敏感键名检查、拒绝同级重复键并重新序列化规范 JSON 落盘，同时为回环 HTTP 监听增加 32 并发连接上限。
+- **客户端与发布包修复**：
+  - 修复已连接状态下订阅定时自动刷新触发 `reload_providers` 失败死循环的问题，更新落盘后按需无 UAC 静默重连；
+  - 修复 Kill Switch 触发后重连失败未自动恢复 WFP 断流保护的问题；
+  - 连接页移除 sing-box 不支持的 `/dns/query` 查询框，改为实时展示脱敏后的内核警告与诊断日志；修复被异常加密的便携版 `data/README.txt` 及本地 `.json` 导入文案。
+
+---
+
 # T v0.3.1
 
 Windows x64 轻量级纯 TUN 网络代理客户端（速率优化、全量逻辑审计修复与安全加固版）。
@@ -5,8 +26,8 @@ Windows x64 轻量级纯 TUN 网络代理客户端（速率优化、全量逻辑
 ## v0.3.1 核心更新
 
 - **吞吐与延迟全面提速**：
-  - 默认切换为 **`Mixed` 混合协议栈 + `Fake-IP`**，千兆宽带下 TCP 走 Windows 内核栈跑满带宽、网页首包零等待；
-  - 平衡 **`gVisor`** 模式速率与资源占用（9000 MTU 巨型帧 + `udp_timeout: 2m` 加速空闲 UDP NAT 回收）；
+  - Windows 默认采用 **`System` 系统协议栈 + `Fake-IP`** 与统一 **1500 标准 MTU**（支持 `System` / `Mixed` / `gVisor` 切换，`udp_timeout: 2m` 加速空闲 UDP NAT 回收），千兆宽带下跑满带宽且网页首包零等待；
+  - 默认直连与兜底 DNS 采用本地物理网卡 **`dhcp`**（零回环、兼容内网域名，支持在设置页按需覆写自定义直连/代理 DNS，开启「防 DNS 泄露」时自动经代理隧道解析海外 DNS）；
   - `sing-box` Go GC 调优至 `GOMEMLIMIT=256MiB` / `GOGC=100`，消除高速下载抖动；
   - 自动合并路由表中相邻同类规则（`coalesce_route_rules`），开启 `dns.independent_cache`、全代理出站 `udp_fragment` 及按需 `tcp_fast_open`。
 - **sing-box 1.12+ 规则与订阅解析修复**：

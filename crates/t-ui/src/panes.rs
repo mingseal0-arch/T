@@ -720,8 +720,6 @@ pub fn connections(s: Style) -> AnyElement {
     let conns = ui.observe(|a| a.connections.clone());
     let query = ui.observe(|a| a.conn_query.clone());
     let sort_mode = ui.observe(|a| a.conn_sort);
-    let dns_draft = ui.observe(|a| a.dns_query_draft.clone());
-    let dns_result = ui.observe(|a| a.dns_query_result.clone());
     let dns_logs = ui.observe(|a| a.dns_logs.clone());
     let toolbar = view()
         .px(s.p(12.))
@@ -785,27 +783,22 @@ pub fn connections(s: Style) -> AnyElement {
         .child(
             s.row(6.)
                 .items_center()
-                .child(s.text("DNS 解析排查与内核日志", 12., p.text_primary, true)),
+                .child(s.text("内核警告与诊断日志", 12., p.text_primary, true).flex_1())
+                .child(chip(
+                    s,
+                    "刷新日志",
+                    Some(I::ArrowsClockwiseDuotone),
+                    Message::RefreshConnections,
+                    false,
+                    true,
+                )),
         )
-        .child(
-            s.row(6.)
-                .child(s.field(
-                    "输入域名测试 DNS 解析（如 google.com）…",
-                    dns_draft,
-                    Message::DnsQueryInputChanged,
-                    Some(Message::RunDnsQuery),
-                ))
-                .child(s.action("解析", None, Message::RunDnsQuery, 27., 12., false, true)),
-        )
-        .child(dynamic(move || {
-            dns_result
-                .get()
-                .map(|res| s.text(res, 11.5, p.text_secondary, false))
-        }))
         .child(dynamic(move || {
             let logs = dns_logs.get();
             if logs.is_empty() {
-                return None;
+                return s
+                    .text("暂无内核警告日志（当前运行正常）", 11., p.text_muted, false)
+                    .into_element();
             }
             let mut box_col = view().gap(s.p(2.));
             for line in logs.into_iter().take(8) {
@@ -814,7 +807,7 @@ pub fn connections(s: Style) -> AnyElement {
                         .number_of_lines(1),
                 );
             }
-            Some(box_col)
+            box_col.into_element()
         }));
     let body = dynamic(move || {
         if !connected.get() {
@@ -1023,7 +1016,7 @@ pub fn subscriptions(s: Style) -> AnyElement {
                 .gap(s.p(2.))
                 .child(heading(s, I::FolderOpenDuotone, "导入本地 YAML 配置文件"))
                 .child(s.text(
-                    "支持 Clash / sing-box .yaml 与 .yml 文件",
+                    "支持 Clash / sing-box .yaml、.yml 与 .json 文件",
                     12.,
                     p.text_muted,
                     false,

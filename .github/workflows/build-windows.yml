@@ -181,7 +181,7 @@ jobs:
             throw "Could not parse workspace version from Cargo.toml"
           }
           $tag = "v$($Matches[1])"
-          $notes = "T $tag Windows x64（纯 sing-box 1.12+ 内核 + Mixed/gVisor TUN + Fake-IP + 路由合并与 DNS 独立缓存 + .srs 分流 + 原生 WFP 动态断流保护 + Named Pipe 提权 + DPAPI 加密 + 通用环境体检）"
+          $notes = "T $tag Windows x64（纯 sing-box 1.12+ 内核 + System/Mixed/gVisor TUN + Fake-IP + 路由合并与 DNS 独立缓存 + .srs 分流 + 原生 WFP 动态断流保护 + Named Pipe 提权 + DPAPI 加密 + 通用环境体检）"
           $files = @("T-Windows-x64.zip")
           $setup = Get-ChildItem -Filter "T-*-x64-setup.exe" | Select-Object -First 1
           if ($setup) { $files += $setup.Name }

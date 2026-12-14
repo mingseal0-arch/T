@@ -71,7 +71,8 @@ pub fn build_singbox_runtime_config(
         }),
         json!({
             "type": "direct",
-            "tag": "direct"
+            "tag": "direct",
+            "connect_timeout": "5s"
         }),
     ];
     full_outbounds.extend(outbounds);
@@ -91,7 +92,7 @@ pub fn build_singbox_runtime_config(
             "auto_route": true,
             "strict_route": opts.anti_ip_leak,
             "stack": opts.tun_stack.as_str(),
-            "udp_timeout": "2m",
+            "udp_timeout": "45s",
             // Only exclude loopback/link-local/multicast/broadcast so 172.19.0.1/30 (TUN + DNS)
             // and router DNS (192.168.x.x / 10.x.x.x) are never bypassed; private LAN traffic is
             // routed direct via `ip_is_private: true` in `route.rules`.
@@ -473,7 +474,10 @@ pub fn build_singbox_runtime_config(
         "experimental": {
             "cache_file": {
                 "enabled": true,
-                "store_fakeip": opts.dns_strategy == DnsStrategy::FakeIp
+                // Keep Fake-IP mappings in memory only; persisting them via bbolt fsync on Windows
+                // triggers Defender/write-lock stalls on long browsing sessions, and T already flushes
+                // Windows DNS cache on every connect/disconnect.
+                "store_fakeip": false
             },
             "clash_api": {
                 "external_controller": opts.controller_addr,
@@ -1348,6 +1352,9 @@ fn mihomo_proxy_to_singbox(
         "anytls" => {
             ob.insert("type".into(), "anytls".into());
             ob.insert("password".into(), y_str(m, "password")?.into());
+            ob.insert("idle_session_check_interval".into(), "30s".into());
+            ob.insert("idle_session_timeout".into(), "30s".into());
+            ob.insert("min_idle_session".into(), JsonValue::Number(0.into()));
             // AnyTLS always requires TLS.
             apply_tls_and_transport(m, &mut ob, opts.enable_tls_fragment, true);
             "AnyTLS"
@@ -1428,6 +1435,9 @@ fn mihomo_proxy_to_singbox(
         _ => return None,
     };
 
+    // Bound outbound connect stalls to 5s (instead of OS 21-75s TCP SYN timeouts) so
+    // half-open or dead routes never block the connection pool over long sessions.
+    ob.insert("connect_timeout".into(), "5s".into());
     // Enable UDP fragmentation on all proxy outbounds to prevent QUIC/UDP packet drops on large datagrams.
     ob.insert("udp_fragment".into(), JsonValue::Bool(true));
     // Enable TCP Fast Open on TCP-based outbounds when user enables TCP concurrency / fast dialing.
@@ -1687,6 +1697,7 @@ proxies:
         let parsed: JsonValue = serde_json::from_str(&res.json).unwrap();
         assert_eq!(parsed["inbounds"][0]["stack"].as_str(), Some("gvisor"));
         assert_eq!(parsed["inbounds"][0]["mtu"].as_u64(), Some(1500));
+        assert_eq!(parsed["inbounds"][0]["udp_timeout"].as_str(), Some("45s"));
         assert_eq!(parsed["inbounds"][0]["address"][0].as_str(), Some("172.19.0.1/30"));
         assert!(parsed["inbounds"][0].get("sniff").is_none());
         assert_eq!(parsed["dns"]["servers"][2]["type"].as_str(), Some("fakeip"));
@@ -1696,8 +1707,11 @@ proxies:
             Some("127.0.0.1:19090")
         );
         assert_eq!(parsed["experimental"]["cache_file"]["enabled"].as_bool(), Some(true));
+        assert_eq!(parsed["experimental"]["cache_file"]["store_fakeip"].as_bool(), Some(false));
         assert_eq!(parsed["outbounds"][0]["type"].as_str(), Some("selector"));
+        assert_eq!(parsed["outbounds"][1]["connect_timeout"].as_str(), Some("5s"));
         assert_eq!(parsed["outbounds"][2]["type"].as_str(), Some("vless"));
+        assert_eq!(parsed["outbounds"][2]["connect_timeout"].as_str(), Some("5s"));
         assert_eq!(parsed["outbounds"][2]["tls"]["reality"]["enabled"].as_bool(), Some(true));
         assert_eq!(parsed["outbounds"][2]["tls"]["utls"]["enabled"].as_bool(), Some(true));
         assert_eq!(parsed["outbounds"][3]["type"].as_str(), Some("hysteria2"));

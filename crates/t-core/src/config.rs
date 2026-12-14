@@ -68,9 +68,9 @@ impl MiniStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TunStackMode {
+    #[default]
     GVisor,
     Mixed,
-    #[default]
     System,
 }
 
@@ -275,7 +275,7 @@ impl Default for AppSettings {
             active_profile_id: None,
             selected_node: None,
             node_aliases: std::collections::HashMap::new(),
-            tun_stack: TunStackMode::System,
+            tun_stack: TunStackMode::GVisor,
             dns_strategy: DnsStrategy::FakeIp,
             tcp_concurrent: false,
             enable_local_proxy: false,

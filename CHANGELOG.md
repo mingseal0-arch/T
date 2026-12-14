@@ -1,3 +1,18 @@
+# T v0.3.5
+
+Windows x64 轻量级纯 TUN 网络代理客户端（长连接稳定性全面加固，解决运行一段时间后变慢或无响应问题）。
+
+## v0.3.5 核心更新
+
+- **解决 Windows 长连接变慢/无响应问题**：
+  - 默认 TUN 协议栈恢复为纯用户态 **`gVisor`**，规避 Windows `system` 栈长时间运行后的内核 TCP 重定向死锁与 Socket 耗尽（设置页仍支持手动切换 `gVisor` / `Mixed` / `System`）；
+  - 关闭 `cache_file.store_fakeip` 磁盘落盘（保留 `.srs` 规则集缓存），消除 Windows 下 Fake-IP 频繁 `bbolt fsync` 与 Defender 实时扫描导致的全局写锁卡顿；
+  - 为所有代理出站及 `direct` 增加 `connect_timeout: "5s"`，`udp_timeout` 收紧至 `45s`，`anytls` 显式配置 30 秒空闲会话清理，防止半开死链与僵死会话阻塞连接池；
+  - `sing-box` 进程 `GOMEMLIMIT` 由 `256MiB` 提升至 `512MiB`，消除长会话下的 Go GC 抖动；
+  - 检测到网卡切换或系统休眠唤醒时自动清理旧的半开代理连接并刷新系统 DNS 缓存，避免恢复后页面假死。
+
+---
+
 # T v0.3.4
 
 Windows x64 轻量级纯 TUN 网络代理客户端（修复 Windows DHCP 卡顿及 QUIC / DoH / H3 自定义 DNS 生效问题）。

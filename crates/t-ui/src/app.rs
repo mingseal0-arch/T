@@ -1885,8 +1885,11 @@ impl TApp {
                 self.net_fp_pending = false;
                 if net_fp != 0 && self.last_net_fingerprint != 0 && net_fp != self.last_net_fingerprint {
                     self.last_net_fingerprint = net_fp;
+                    let engine = self.engine.clone();
                     self.perform(
                         async move {
+                            // Clear half-open/stale sockets after network change or sleep/wake.
+                            let _ = engine.close_all_connections().await;
                             let _ = tokio::task::spawn_blocking(
                                 t_core::win_net::flush_windows_dns_cache,
                             )

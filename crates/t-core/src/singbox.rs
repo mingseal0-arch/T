@@ -137,7 +137,8 @@ pub fn build_singbox_runtime_config(
     if direct_needs_bootstrap {
         dns_servers.push(json!({
             "tag": "dns-local",
-            "type": "dhcp"
+            "type": "udp",
+            "server": "223.5.5.5"
         }));
     }
     if opts.dns_strategy == DnsStrategy::FakeIp {
@@ -221,7 +222,7 @@ pub fn build_singbox_runtime_config(
     }
 
     let mut route_rules: Vec<JsonValue> = vec![
-        json!({ "action": "sniff" }),
+        json!({ "action": "sniff", "timeout": "100ms" }),
         json!({ "protocol": "dns", "action": "hijack-dns" }),
         json!({ "ip_is_private": true, "outbound": "direct" }),
     ];
@@ -522,14 +523,16 @@ fn build_singbox_dns_server(
     let mut fallback_local = false;
     match trimmed {
         None if default_local => {
-            // Use sing-box native `dhcp` DNS so direct queries go to the physical NIC's real
-            // system/router/corporate DNS without looping back through Windows Dnscache/Wintun.
-            obj.insert("type".into(), JsonValue::String("dhcp".into()));
+            // Fast IP-based direct UDP DNS (5-15ms) avoids Windows `dhcp` DHCPINFORM stalls
+            // and never loops back through Wintun `hijack-dns`.
+            obj.insert("type".into(), JsonValue::String("udp".into()));
+            obj.insert("server".into(), JsonValue::String("223.5.5.5".into()));
             fallback_local = true;
         }
         None => {
-            // IP-based DoH avoids bootstrap domain resolution loops and hits nearest PoP via proxy.
-            obj.insert("type".into(), JsonValue::String("https".into()));
+            // `dns-proxy` already detours through the encrypted proxy tunnel; using TCP DNS
+            // avoids a redundant inner TLS+HTTP/2 handshake (+150-300ms) and works on all nodes.
+            obj.insert("type".into(), JsonValue::String("tcp".into()));
             obj.insert("server".into(), JsonValue::String("1.1.1.1".into()));
         }
         Some(s) if s.to_ascii_lowercase().starts_with("dhcp://") => {
@@ -607,7 +610,8 @@ fn build_singbox_dns_server(
             let authority = rest.split('/').next().unwrap_or(rest);
             let (host, port) = split_host_and_port(authority);
             if host.is_empty() {
-                obj.insert("type".into(), JsonValue::String("dhcp".into()));
+                obj.insert("type".into(), JsonValue::String("udp".into()));
+                obj.insert("server".into(), JsonValue::String("223.5.5.5".into()));
                 fallback_local = true;
             } else {
                 obj.insert("type".into(), JsonValue::String("udp".into()));

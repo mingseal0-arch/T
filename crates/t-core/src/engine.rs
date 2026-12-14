@@ -2153,7 +2153,7 @@ async fn probe_delay(
 ) -> DelayResult {
     let node = urlencoding_path_segment(node);
     let url = format!(
-        "http://{addr}/proxies/{node}/delay?url=https://www.gstatic.com/generate_204&timeout={core_timeout_ms}"
+        "http://{addr}/proxies/{node}/delay?url=http://www.gstatic.com/generate_204&timeout={core_timeout_ms}"
     );
     let classify = |err: reqwest::Error| {
         if err.is_timeout() || err.status() == Some(reqwest::StatusCode::GATEWAY_TIMEOUT) {

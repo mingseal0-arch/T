@@ -392,7 +392,10 @@ impl ProxyEngine {
             } else {
                 settings.custom_dns.clone()
             },
+            bootstrap_dns: settings.bootstrap_dns.clone(),
+            subscription_domains: collect_subscription_domains(&self.paths),
             local_dns_servers: crate::win_net::detect_local_dhcp_dns(),
+            host_has_ipv6: crate::win_net::has_operational_ipv6(),
             direct_rules: merge_process_and_net_rules(&settings.process_direct_rules, &settings.direct_rules),
             proxy_rules: merge_process_and_net_rules(&settings.process_proxy_rules, &settings.proxy_rules),
             anti_webrtc: settings.anti_webrtc,
@@ -973,6 +976,7 @@ impl ProxyEngine {
             global_rules_yaml: None,
             direct_dns: settings.direct_dns.clone(),
             proxy_dns: settings.proxy_dns.clone(),
+            bootstrap_dns: settings.bootstrap_dns.clone(),
             local_dns_servers: crate::win_net::detect_local_dhcp_dns(),
             ..Default::default()
         };
@@ -1987,6 +1991,29 @@ fn resolve_active_log_path(paths: &AppPaths) -> PathBuf {
     primary
 }
 
+fn collect_subscription_domains(paths: &AppPaths) -> Vec<String> {
+    let mut domains = Vec::new();
+    for p in paths.load_profiles() {
+        if let crate::config::ProfileSource::Url { url } = p.source {
+            if let Ok(parsed) = url::Url::parse(url.trim()) {
+                if let Some(host) = parsed.host_str() {
+                    let h = host
+                        .trim()
+                        .trim_matches(|c| c == '[' || c == ']')
+                        .to_ascii_lowercase();
+                    if !h.is_empty()
+                        && h.parse::<std::net::IpAddr>().is_err()
+                        && !domains.contains(&h)
+                    {
+                        domains.push(h);
+                    }
+                }
+            }
+        }
+    }
+    domains
+}
+
 /// Reads recent sanitized kernel warning/error/diagnostic log lines from the active runtime log file.
 pub fn read_recent_dns_logs(paths: &AppPaths) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
@@ -2015,26 +2042,32 @@ pub fn read_recent_dns_logs(paths: &AppPaths) -> Vec<String> {
         .map(|l| {
             let cleaned = strip_mihomo_time_prefix(l);
             let low = cleaned.to_ascii_lowercase();
-            if [
-                "://",
-                "password",
-                "uuid",
-                "token",
-                "secret",
-                "authorization",
-                "short-id",
-                "short_id",
-                "private-key",
-                "private_key",
-                "public-key",
-                "public_key",
-                "bearer ",
-                "subscription-userinfo",
-                "api-key",
-                "api_key",
-            ]
-            .iter()
-            .any(|k| low.contains(k))
+            let has_url_userinfo = low
+                .split_once("://")
+                .is_some_and(|(_, rest)| {
+                    let authority = rest.split(['/', '?', ' ', '"', '\'']).next().unwrap_or("");
+                    authority.contains('@')
+                });
+            if has_url_userinfo
+                || [
+                    "password",
+                    "uuid",
+                    "token",
+                    "secret",
+                    "authorization",
+                    "short-id",
+                    "short_id",
+                    "private-key",
+                    "private_key",
+                    "public-key",
+                    "public_key",
+                    "bearer ",
+                    "subscription-userinfo",
+                    "api-key",
+                    "api_key",
+                ]
+                .iter()
+                .any(|k| low.contains(k))
             {
                 "内核日志条目（敏感信息已隐藏）".to_string()
             } else {

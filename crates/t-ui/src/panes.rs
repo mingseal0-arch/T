@@ -1351,6 +1351,7 @@ pub fn settings(s: Style) -> AnyElement {
     });
     let direct_dns = ui.observe(|a| a.settings.direct_dns.clone());
     let proxy_dns = ui.observe(|a| a.settings.proxy_dns.clone());
+    let bootstrap_dns = ui.observe(|a| a.settings.bootstrap_dns.clone());
     let tun_stack = ui.observe(|a| a.settings.tun_stack);
     let dns_strategy = ui.observe(|a| a.settings.dns_strategy);
     #[cfg(not(target_os = "android"))]
@@ -1435,11 +1436,11 @@ pub fn settings(s: Style) -> AnyElement {
                 .gap(s.p(8.))
                 .child(s.image(I::ShieldCheckDuotone, 16., p.accent))
                 .child(
-                    s.text("直连 / 代理 DNS", 13., p.text_primary, true)
+                    s.text("直连 / 代理 / 节点 DNS", 13., p.text_primary, true)
                         .flex_1(),
                 )
                 .child(dynamic(move || {
-                    let total = direct_dns.get().len() + proxy_dns.get().len();
+                    let total = direct_dns.get().len() + proxy_dns.get().len() + bootstrap_dns.get().len();
                     (total > 0).then(|| s.text(format!("{total} 项"), 11., p.text_muted, false))
                 }))
                 .child(chip(
@@ -1955,11 +1956,16 @@ pub fn settings_modal(s: Style) -> AnyElement {
     let direct_dns = ui.observe(|a| a.settings.direct_dns.clone());
     let proxy_dns_draft = ui.observe(|a| a.proxy_dns_draft.clone());
     let proxy_dns = ui.observe(|a| a.settings.proxy_dns.clone());
+    let bootstrap_dns_draft = ui.observe(|a| a.bootstrap_dns_draft.clone());
+    let bootstrap_dns = ui.observe(|a| a.settings.bootstrap_dns.clone());
     let direct_dns_placeholder = ui.observe(|a| {
-        t_core::singbox::effective_dns_labels(&a.settings, &a.system_dhcp_dns).0
+        t_core::singbox::effective_dns_labels_all(&a.settings, &a.system_dhcp_dns).0
     });
     let proxy_dns_placeholder = ui.observe(|a| {
-        t_core::singbox::effective_dns_labels(&a.settings, &a.system_dhcp_dns).1
+        t_core::singbox::effective_dns_labels_all(&a.settings, &a.system_dhcp_dns).1
+    });
+    let bootstrap_dns_placeholder = ui.observe(|a| {
+        t_core::singbox::effective_dns_labels_all(&a.settings, &a.system_dhcp_dns).2
     });
     let proc_draft = ui.observe(|a| a.process_rule_draft.clone());
     let proc_direct_rules = ui.observe(|a| a.settings.process_direct_rules.clone());
@@ -1975,7 +1981,7 @@ pub fn settings_modal(s: Style) -> AnyElement {
         };
         let (icon, title) = match kind {
             SettingsModal::Rules => (I::GlobeSimpleDuotone, "管理直连地址 / 域名"),
-            SettingsModal::Dns => (I::ShieldCheckDuotone, "管理直连 / 代理 DNS"),
+            SettingsModal::Dns => (I::ShieldCheckDuotone, "管理 DNS 服务器"),
             SettingsModal::Process => (I::FoldersDuotone, "管理进程级分流规则"),
             SettingsModal::ConnHistory => (I::FoldersDuotone, "连接历史与统计"),
         };
@@ -2093,18 +2099,53 @@ pub fn settings_modal(s: Style) -> AnyElement {
                         let mut row = s.row(5.).flex_wrap();
                         for (idx, item) in items.into_iter().enumerate() {
                             let rm = item.clone();
-                            let (display, border, fg) = if idx == 0 {
-                                (format!("主用 · {item}"), p.accent, p.accent)
+                            let promote = item.clone();
+                            if idx == 0 {
+                                row = row.child(removable_chip(
+                                    s,
+                                    format!("主用 · {item}"),
+                                    p.accent,
+                                    p.accent,
+                                    Message::RemoveDnsEntry(dns_kind, rm),
+                                ));
                             } else {
-                                (item, p.border, p.text_secondary)
-                            };
-                            row = row.child(removable_chip(
-                                s,
-                                display,
-                                border,
-                                fg,
-                                Message::RemoveDnsEntry(dns_kind, rm),
-                            ));
+                                row = row.child(
+                                    view()
+                                        .h(s.p(22.))
+                                        .pl(s.p(7.))
+                                        .pr(s.p(4.))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(s.p(4.))
+                                        .rounded(s.p(5.))
+                                        .border(s.p(1.))
+                                        .border_color(p.border)
+                                        .bg(p.input_bg)
+                                        .child(
+                                            button()
+                                                .accessibility_label(format!("设为主用 {item}"))
+                                                .on_press(Ui::get().action(
+                                                    Message::PromoteDnsEntry(dns_kind, promote),
+                                                ))
+                                                .child(
+                                                    s.text(item.clone(), 11.5, p.text_secondary, false)
+                                                        .number_of_lines(1),
+                                                ),
+                                        )
+                                        .child(
+                                            button()
+                                                .w(s.p(16.))
+                                                .h(s.p(16.))
+                                                .items_center()
+                                                .justify_center()
+                                                .accessibility_label(format!("移除 {item}"))
+                                                .on_press(Ui::get().action(
+                                                    Message::RemoveDnsEntry(dns_kind, rm),
+                                                ))
+                                                .child(s.image(I::XCircleFill, 12., p.text_muted)),
+                                        ),
+                                );
+                            }
                         }
                         Some(row)
                     });
@@ -2151,6 +2192,21 @@ pub fn settings_modal(s: Style) -> AnyElement {
                         proxy_dns_draft,
                         proxy_dns,
                         Message::ProxyDnsInputChanged,
+                    ))
+                    .child(dns_group(
+                        "节点 / 订阅 DNS（仅用于连接节点与拉取订阅）",
+                        "节点 / 订阅 DNS",
+                        bootstrap_dns_placeholder,
+                        DnsKind::Bootstrap,
+                        bootstrap_dns_draft,
+                        bootstrap_dns,
+                        Message::BootstrapDnsInputChanged,
+                    ))
+                    .child(s.text(
+                        "支持 IP、https://、h3://、quic://、tls://；点击非主用标签可一键切换主用；配置代理 DNS 后海外域名直接由其解析（不经 Fake-IP）。",
+                        11.,
+                        p.text_muted,
+                        false,
                     ))
             }
             SettingsModal::Process => {

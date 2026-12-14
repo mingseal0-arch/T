@@ -1,3 +1,23 @@
+# T v0.3.6
+
+Windows x64 轻量级纯 TUN 网络代理客户端（全面根治代理与自定义 DoH/QUIC DNS 绕过，新增独立节点/订阅 DNS 与切网自动恢复）。
+
+## v0.3.6 核心更新
+
+- **彻底根治双栈 IPv6 与 Windows SMHNR 导致的代理/DNS 绕过**：
+  - 自动探测宿主机有效 IPv6 状态（`has_operational_ipv6`）：双栈 Windows 下 Wintun 绑定双栈地址并在未开 IPv6 代理时拒绝 `2000::/3`，彻底阻断 IPv6 流量与 IPv6 DNS 绕过代理；纯 IPv4 宿主机仅绑定 IPv4 避免启动报错；
+  - Windows TUN 始终启用 `strict_route: true` 并补充 `port: [53] -> hijack-dns` 兜底，封堵 Windows 多宿主 DNS 绕过 53 端口；
+  - 内置 `use-application-dns.net` 等浏览器 DoH 探针 `NXDOMAIN` 拦截；启用「覆写 DNS」且配置自定义 DNS 后，拦截应用层 853 与常见公共 DoH 域名 443 绕过，确保浏览器真正走内核配置的 DoH/QUIC/H3 DNS。
+- **自定义 DoH / QUIC / H3 DNS 全面生效与独立「节点 / 订阅 DNS」**：
+  - 开启「覆写 DNS」并配置自定义代理 DNS 时，自动由该代理 DNS 直接接管海外 `A`/`AAAA` 解析（不再被 `Fake-IP` 截胡）；
+  - 新增独立的第 3 组 **「节点 / 订阅 DNS」**（`dns-node`，用于 `route.default_domain_resolver` 与可选订阅域名解析），与直连/代理 DNS 完全解耦；
+  - 解除 `geosite-cn` / `geoip-cn` 对「全局分流规则」开关的硬绑定，内置 `.cn` 直连 DNS 规则；本地 UDP 引导自动过滤易被污染的海外公网 DNS 并支持 PPPoE / 5G WWAN 网卡探测。
+- **切网自动恢复与交互完善**：
+  - 连接中切换 Wi-Fi / 手机热点导致网关 DNS IP 变更时，自动无 UAC 静默重连并刷新新网卡 DNS 与 IPv6 状态；
+  - 「管理 DNS 服务器」弹窗支持点击非主用标签一键切换为主用，自动迁移旧版 `overseas_dns` / `custom_dns` 配置，优化诊断日志脱敏保留真实 DoH/QUIC 报错。
+
+---
+
 # T v0.3.5
 
 Windows x64 轻量级纯 TUN 网络代理客户端（长连接稳定性全面加固，解决运行一段时间后变慢或无响应问题）。

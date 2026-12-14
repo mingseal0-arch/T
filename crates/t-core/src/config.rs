@@ -141,13 +141,17 @@ pub struct AppSettings {
     pub custom_dns: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overseas_dns: Vec<String>,
-    /// Direct DNS servers (`direct-nameserver` / `proxy-server-nameserver` / CN & direct-rule policy).
-    /// When empty, defaults to `system` (Windows/OS system DNS).
+    /// Direct DNS servers (`direct-nameserver` / CN & direct-rule policy).
+    /// When empty, defaults to physical-NIC local UDP DNS (fallback `223.5.5.5`).
     #[serde(default)]
     pub direct_dns: Vec<String>,
-    /// Proxy DNS servers (`nameserver`).
+    /// Proxy DNS servers (`nameserver` for overseas/proxied domains).
     #[serde(default)]
     pub proxy_dns: Vec<String>,
+    /// Dedicated DNS servers used ONLY for proxy node server hostnames (`route.default_domain_resolver`)
+    /// and subscription URL resolution, completely isolated from `direct_dns` / `proxy_dns`.
+    #[serde(default)]
+    pub bootstrap_dns: Vec<String>,
     /// User-configured direct-connect domains, IPs, or CIDRs prepended to runtime `rules`.
     #[serde(default)]
     pub direct_rules: Vec<String>,
@@ -254,6 +258,7 @@ impl Default for AppSettings {
             overseas_dns: Vec::new(),
             direct_dns: Vec::new(),
             proxy_dns: Vec::new(),
+            bootstrap_dns: Vec::new(),
             direct_rules: Vec::new(),
             proxy_rules: Vec::new(),
             auto_refresh_hours: None,
@@ -474,8 +479,21 @@ impl AppPaths {
         let Ok(raw) = fs::read_to_string(&self.settings_file) else {
             return AppSettings::default();
         };
-        match serde_json::from_str(&raw) {
-            Ok(s) => s,
+        match serde_json::from_str::<AppSettings>(&raw) {
+            Ok(mut s) => {
+                // Migrate legacy invisible `overseas_dns` / `custom_dns` into `proxy_dns`
+                // so users can view and manage them in the DNS modal.
+                if s.proxy_dns.is_empty() {
+                    if !s.overseas_dns.is_empty() {
+                        s.proxy_dns = std::mem::take(&mut s.overseas_dns);
+                    } else if !s.custom_dns.is_empty() {
+                        s.proxy_dns = std::mem::take(&mut s.custom_dns);
+                    }
+                }
+                s.overseas_dns.clear();
+                s.custom_dns.clear();
+                s
+            }
             Err(_) => {
                 backup_corrupt_file(&self.settings_file);
                 AppSettings::default()

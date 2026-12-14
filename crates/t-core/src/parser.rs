@@ -24,14 +24,22 @@ pub struct RuntimeConfigOptions {
     /// Optional global rules YAML (`rule-providers` + `rules`) that overrides the subscription's
     /// bundled rules when `tun_enable == true`. Target `PROXY` is rewritten to `primary_group`.
     pub global_rules_yaml: Option<String>,
-    /// Direct DNS servers (`direct-nameserver` / `proxy-server-nameserver` / CN & direct-rule policy).
+    /// Direct DNS servers (`direct-nameserver` / CN & direct-rule policy).
     /// When empty, defaults to local physical-NIC DNS (or `223.5.5.5` fallback).
     pub direct_dns: Vec<String>,
     /// Proxy DNS servers (`nameserver`).
     pub proxy_dns: Vec<String>,
+    /// Dedicated DNS servers used ONLY for proxy node server hostnames (`route.default_domain_resolver`)
+    /// and subscription URL host resolution.
+    pub bootstrap_dns: Vec<String>,
+    /// Subscription profile hostnames whose DNS queries should route via the dedicated node/subscription DNS.
+    pub subscription_domains: Vec<String>,
     /// Detected local physical-NIC DHCP DNS IP(s) used for direct UDP resolution and DoH/DoQ bootstrap,
     /// avoiding Windows `sing-box` `type: "dhcp"` `DHCPINFORM` broadcast stalls.
     pub local_dns_servers: Vec<String>,
+    /// Whether the host currently has an operational non-link-local IPv6 address (so Wintun binds
+    /// dual-stack to prevent IPv6 bypasses on dual-stack hosts without failing on IPv6-disabled hosts).
+    pub host_has_ipv6: bool,
     /// User-configured direct-connect domains, IPs, or CIDRs prepended to `rules`.
     pub direct_rules: Vec<String>,
     /// User-configured proxy-forced domains, IPs, or CIDRs prepended to `rules`.

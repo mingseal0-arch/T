@@ -606,8 +606,8 @@ pub fn detect_local_dhcp_dns() -> Vec<String> {
             if adapter.OperStatus != IfOperStatusUp {
                 continue;
             }
-            // Ethernet (6) or Wi-Fi (71)
-            if adapter.IfType != 6 && adapter.IfType != 71 {
+            // Ethernet (6), PPPoE (23), Wi-Fi (71), or Cellular WWAN (243/244)
+            if !matches!(adapter.IfType, 6 | 23 | 71 | 243 | 244) {
                 continue;
             }
             let friendly = wide_ptr_to_string(adapter.FriendlyName);
@@ -904,6 +904,49 @@ pub fn current_network_fingerprint() -> u64 {
 #[cfg(not(windows))]
 pub fn current_network_fingerprint() -> u64 {
     0
+}
+
+/// Returns `true` if the host currently has at least one non-loopback, non-link-local IPv6 unicast
+/// address outside our TUN ULA (`fdfe:dcba::/32`). Used to decide whether to attach an IPv6 address
+/// to Wintun when IPv6 proxying is disabled (captures dual-stack IPv6 bypasses without failing on
+/// IPv6-disabled Windows hosts).
+#[cfg(windows)]
+pub fn has_operational_ipv6() -> bool {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetUnicastIpAddressTable, MIB_UNICASTIPADDRESS_ROW,
+        MIB_UNICASTIPADDRESS_TABLE,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET6;
+
+    unsafe {
+        let mut ip_table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+        if GetUnicastIpAddressTable(AF_INET6, &mut ip_table) != 0 || ip_table.is_null() {
+            return false;
+        }
+        let num = (*ip_table).NumEntries as usize;
+        let rows = std::slice::from_raw_parts(
+            (*ip_table).Table.as_ptr() as *const MIB_UNICASTIPADDRESS_ROW,
+            num,
+        );
+        let found = rows.iter().any(|row| {
+            if row.Address.si_family != AF_INET6 {
+                return false;
+            }
+            let b = row.Address.Ipv6.sin6_addr.u.Byte;
+            let is_unspecified = b.iter().all(|&x| x == 0);
+            let is_loopback = b == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+            let is_link_local = b[0] == 0xfe && (b[1] & 0xc0) == 0x80;
+            let is_own_tun = b[0] == 0xfd && b[1] == 0xfe && b[2] == 0xdc && b[3] == 0xba;
+            !is_unspecified && !is_loopback && !is_link_local && !is_own_tun
+        });
+        FreeMibTable(ip_table as *const _);
+        found
+    }
+}
+
+#[cfg(not(windows))]
+pub fn has_operational_ipv6() -> bool {
+    false
 }
 
 /// Starts the installed `TTunHelper` service on demand without UAC (requires SDDL `SERVICE_START`

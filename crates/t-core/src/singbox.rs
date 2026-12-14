@@ -78,19 +78,25 @@ pub fn build_singbox_runtime_config(
     full_outbounds.extend(outbounds);
 
     let tun_mtu = 1500;
+    let bind_tun_ipv6 = opts.ipv6 || opts.host_has_ipv6;
     let mut inbounds = if opts.tun_enable {
         vec![json!({
             "type": "tun",
             "tag": "tun-in",
             "interface_name": "T",
-            "address": if opts.ipv6 {
+            // Bind dual-stack addresses whenever IPv6 proxying is on OR the host has operational IPv6,
+            // so Windows dual-stack networks cannot bypass TUN/proxy over IPv6 while pure IPv4 /
+            // IPv6-disabled Windows hosts never fail Wintun IPv6 address assignment.
+            "address": if bind_tun_ipv6 {
                 json!(["172.19.0.1/30", "fdfe:dcba:9876::1/126"])
             } else {
                 json!(["172.19.0.1/30"])
             },
             "mtu": tun_mtu,
             "auto_route": true,
-            "strict_route": opts.anti_ip_leak,
+            // Always enable strict_route on Windows TUN so Windows SMHNR cannot send port-53 DNS
+            // directly out the physical NIC bypassing `hijack-dns` and custom DoH/QUIC DNS.
+            "strict_route": true,
             "stack": opts.tun_stack.as_str(),
             "udp_timeout": "45s",
             // Only exclude loopback/link-local/multicast/broadcast so 172.19.0.1/30 (TUN + DNS)
@@ -119,21 +125,23 @@ pub fn build_singbox_runtime_config(
         }));
     }
 
-    let (custom_direct, custom_proxy, _) = effective_custom_dns(
+    let (custom_direct, custom_proxy, proxy_from_leak) = effective_custom_dns(
         opts.override_dns,
         &opts.direct_dns,
         &opts.proxy_dns,
         opts.anti_dns_leak,
         opts.dns_strategy,
     );
-    // Avoid sing-box 1.12's Windows `type: "dhcp"` (UDP/68 DHCPINFORM broadcast stalls) by
-    // using the detected physical-NIC DHCP DNS IP over direct UDP (with fast 223.5.5.5 fallback).
-    let local_udp_ip = opts
-        .local_dns_servers
-        .iter()
-        .map(|s| s.trim())
-        .find(|s| s.parse::<IpAddr>().is_ok())
-        .unwrap_or("223.5.5.5");
+    let custom_bootstrap = effective_bootstrap_dns(opts.override_dns, &opts.bootstrap_dns);
+    // When the user explicitly enables `override_dns` and configures a custom proxy DNS
+    // (e.g. DoH/QUIC/H3/DoT), let `dns-proxy` actually resolve overseas A/AAAA queries instead
+    // of letting Fake-IP swallow 100% of queries and leaving custom proxy DNS unused.
+    let user_configured_proxy_dns = custom_proxy.is_some() && !proxy_from_leak;
+    let use_fakeip = opts.dns_strategy == DnsStrategy::FakeIp && !user_configured_proxy_dns;
+    // Avoid sing-box 1.12's Windows `type: "dhcp"` (UDP/68 DHCPINFORM broadcast stalls) and
+    // avoid GFW-polluted plaintext public UDP DNS by picking a safe local physical-NIC IPv4
+    // (falling back to 223.5.5.5).
+    let local_udp_ip = pick_safe_local_udp_ip(&opts.local_dns_servers, opts.ipv6);
 
     let (direct_dns_server, direct_needs_bootstrap) = build_singbox_dns_server(
         "dns-direct",
@@ -149,9 +157,18 @@ pub fn build_singbox_runtime_config(
         Some("dns-proxy-bootstrap"),
         local_udp_ip,
     );
+    // Dedicated DNS used ONLY for proxy node server hostnames (`route.default_domain_resolver`)
+    // and subscription URL resolution — completely isolated from `dns-direct` QUIC/DoH.
+    let (node_dns_server, node_needs_bootstrap) = build_singbox_dns_server(
+        "dns-node",
+        custom_bootstrap,
+        None,
+        Some("dns-local"),
+        local_udp_ip,
+    );
 
-    let mut dns_servers = vec![proxy_dns_server, direct_dns_server];
-    if direct_needs_bootstrap {
+    let mut dns_servers = vec![proxy_dns_server, direct_dns_server, node_dns_server];
+    if direct_needs_bootstrap || node_needs_bootstrap {
         dns_servers.push(json!({
             "tag": "dns-local",
             "type": "udp",
@@ -168,7 +185,7 @@ pub fn build_singbox_runtime_config(
             "detour": primary_group
         }));
     }
-    if opts.dns_strategy == DnsStrategy::FakeIp {
+    if use_fakeip {
         let mut fakeip = Map::new();
         fakeip.insert("tag".into(), JsonValue::String("dns-fakeip".into()));
         fakeip.insert("type".into(), JsonValue::String("fakeip".into()));
@@ -179,7 +196,7 @@ pub fn build_singbox_runtime_config(
         dns_servers.push(JsonValue::Object(fakeip));
     }
 
-    let use_srs = opts.use_global_rules && (opts.tun_enable || opts.enable_local_proxy);
+    let use_srs = opts.tun_enable || opts.enable_local_proxy;
     let mut dns_rules: Vec<JsonValue> = Vec::new();
     if !opts.ipv6 {
         dns_rules.push(json!({
@@ -188,11 +205,32 @@ pub fn build_singbox_runtime_config(
             "rcode": "NOERROR"
         }));
     }
+    // Official Firefox DoH & Apple Private Relay canary domains: returning NXDOMAIN tells
+    // browsers to use system DNS (captured by sing-box) instead of bypassing via built-in DoH.
+    dns_rules.push(json!({
+        "domain": [
+            "use-application-dns.net",
+            "mask.icloud.com",
+            "mask-h2.icloud.com"
+        ],
+        "action": "predefined",
+        "rcode": "NXDOMAIN"
+    }));
+    // Route subscription hostnames exclusively through `dns-node` when the user configured a
+    // dedicated node/subscription DNS; when unconfigured, let subscription URLs follow normal
+    // split-tunneling so GFW-blocked overseas subscription hosts (e.g. raw.githubusercontent.com)
+    // are not poisoned by direct local UDP DNS during in-tunnel refreshes.
+    if custom_bootstrap.is_some() && !opts.subscription_domains.is_empty() {
+        dns_rules.push(json!({
+            "domain": opts.subscription_domains,
+            "server": "dns-node"
+        }));
+    }
     dns_rules.push(json!({
         "clash_mode": "direct",
         "server": "dns-direct"
     }));
-    if opts.dns_strategy == DnsStrategy::FakeIp {
+    if use_fakeip {
         dns_rules.push(json!({
             "clash_mode": "global",
             "query_type": ["HTTPS", "SVCB"],
@@ -229,7 +267,7 @@ pub fn build_singbox_runtime_config(
         .filter_map(|raw| extract_domain_rule(raw))
         .collect();
     if !proxy_domains.is_empty() {
-        if opts.dns_strategy == DnsStrategy::FakeIp {
+        if use_fakeip {
             dns_rules.push(json!({
                 "domain_suffix": proxy_domains,
                 "query_type": ["HTTPS", "SVCB"],
@@ -247,13 +285,19 @@ pub fn build_singbox_runtime_config(
             "server": "dns-proxy"
         }));
     }
+    // Always route `.cn` domains to `dns-direct` even while remote `geosite-cn.srs` is cold
+    // or when global rules are disabled, so custom direct DoH/QUIC DNS takes effect immediately.
+    dns_rules.push(json!({
+        "domain_suffix": ["cn"],
+        "server": "dns-direct"
+    }));
     if use_srs {
         dns_rules.push(json!({
             "rule_set": ["geosite-cn"],
             "server": "dns-direct"
         }));
     }
-    if opts.dns_strategy == DnsStrategy::FakeIp {
+    if use_fakeip {
         // Answer overseas browser HTTPS (type 65) and SVCB (type 64) probes locally in 0ms
         // while letting domestic/direct domains resolve normally via dns-direct above.
         dns_rules.push(json!({
@@ -270,7 +314,18 @@ pub fn build_singbox_runtime_config(
     let mut route_rules: Vec<JsonValue> = vec![
         json!({ "action": "sniff", "timeout": "100ms" }),
         json!({ "protocol": "dns", "action": "hijack-dns" }),
+        json!({ "port": [53], "action": "hijack-dns" }),
     ];
+
+    // Because TUN always binds an IPv6 address to prevent dual-stack IPv6 proxy bypasses,
+    // reject public IPv6 traffic whenever IPv6 proxying is disabled so apps fall back to IPv4
+    // through the proxy in <1ms instead of leaking or stalling.
+    if !opts.ipv6 {
+        route_rules.push(json!({
+            "ip_cidr": ["2000::/3"],
+            "action": "reject"
+        }));
+    }
 
     if opts.anti_webrtc {
         route_rules.push(json!({
@@ -284,29 +339,59 @@ pub fn build_singbox_runtime_config(
             "action": "reject"
         }));
     }
-    if opts.anti_dns_leak {
+    let doh_domains = [
+        "dns.google",
+        "dns.google.com",
+        "cloudflare-dns.com",
+        "mozilla.cloudflare-dns.com",
+        "dns.quad9.net",
+        "doh.opendns.com",
+    ];
+    let has_any_custom_dns =
+        custom_direct.is_some() || user_configured_proxy_dns || custom_bootstrap.is_some();
+    if opts.override_dns && has_any_custom_dns {
+        // When user explicitly overrides DNS with at least one custom entry, reject inbound
+        // app/browser DoT/DoQ (853) and browser built-in DoH endpoints so Chrome/Edge/Firefox
+        // fall back to system DNS -> sing-box's configured DoH/QUIC DNS.
+        // (sing-box's own dns-direct/dns-proxy/dns-node bypass route.rules.)
         route_rules.push(json!({
             "port": [853],
             "action": "reject"
         }));
-        let doh_domains = [
-            "dns.google",
-            "dns.google.com",
-            "cloudflare-dns.com",
-            "mozilla.cloudflare-dns.com",
-            "dns.quad9.net",
-            "doh.opendns.com",
-        ];
         route_rules.push(json!({
-            "network": "udp",
             "port": [443],
-            "domain": doh_domains,
+            "domain": [
+                "dns.google",
+                "dns.google.com",
+                "cloudflare-dns.com",
+                "mozilla.cloudflare-dns.com",
+                "dns.quad9.net",
+                "doh.opendns.com",
+                "dns.alidns.com",
+                "doh.pub",
+                "dns.adguard-dns.com",
+                "dns.nextdns.io"
+            ],
             "action": "reject"
         }));
-        route_rules.push(json!({
-            "domain": doh_domains,
-            "outbound": primary_group
-        }));
+    }
+    if opts.anti_dns_leak {
+        if !(opts.override_dns && has_any_custom_dns) {
+            route_rules.push(json!({
+                "port": [853],
+                "action": "reject"
+            }));
+            route_rules.push(json!({
+                "network": "udp",
+                "port": [443],
+                "domain": doh_domains,
+                "action": "reject"
+            }));
+            route_rules.push(json!({
+                "domain": doh_domains,
+                "outbound": primary_group
+            }));
+        }
         route_rules.push(json!({
             "ip_cidr": [
                 "8.8.8.8/32",
@@ -319,12 +404,6 @@ pub fn build_singbox_runtime_config(
         }));
     }
     if opts.anti_ip_leak {
-        if !opts.ipv6 {
-            route_rules.push(json!({
-                "ip_cidr": ["2000::/3"],
-                "action": "reject"
-            }));
-        }
         route_rules.push(json!({
             "network": "udp",
             "port": [443],
@@ -349,35 +428,7 @@ pub fn build_singbox_runtime_config(
         "outbound": primary_group
     }));
 
-    let mut rule_sets: Vec<JsonValue> = Vec::new();
-    if use_srs {
-        rule_sets.push(json!({
-            "tag": "geosite-ads",
-            "type": "remote",
-            "format": "binary",
-            "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
-            "download_detour": primary_group,
-            "update_interval": "7d"
-        }));
-        rule_sets.push(json!({
-            "tag": "geosite-cn",
-            "type": "remote",
-            "format": "binary",
-            "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
-            "download_detour": primary_group,
-            "update_interval": "7d"
-        }));
-        rule_sets.push(json!({
-            "tag": "geoip-cn",
-            "type": "remote",
-            "format": "binary",
-            "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
-            "download_detour": primary_group,
-            "update_interval": "7d"
-        }));
-    }
-
-    let skip_fc00_for_fakeip = opts.ipv6 && opts.dns_strategy == DnsStrategy::FakeIp;
+    let skip_fc00_for_fakeip = opts.ipv6 && use_fakeip;
     let mut emitted_ads_srs = false;
     let mut emitted_cn_domain_srs = false;
     let mut emitted_cn_ip_srs = false;
@@ -412,12 +463,13 @@ pub fn build_singbox_runtime_config(
         emitted_cn_ip_srs = cn_ip;
     }
 
-    if use_srs {
+    if use_srs && opts.use_global_rules {
         if !emitted_ads_srs {
             route_rules.push(json!({
                 "rule_set": ["geosite-ads"],
                 "action": "reject"
             }));
+            emitted_ads_srs = true;
         }
         let mut missing_cn: Vec<&str> = Vec::new();
         if !emitted_cn_domain_srs {
@@ -430,6 +482,38 @@ pub fn build_singbox_runtime_config(
             route_rules.push(json!({
                 "rule_set": missing_cn,
                 "outbound": "direct"
+            }));
+        }
+    }
+
+    let mut rule_sets: Vec<JsonValue> = Vec::new();
+    if use_srs {
+        if emitted_ads_srs {
+            rule_sets.push(json!({
+                "tag": "geosite-ads",
+                "type": "remote",
+                "format": "binary",
+                "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
+                "download_detour": primary_group,
+                "update_interval": "7d"
+            }));
+        }
+        rule_sets.push(json!({
+            "tag": "geosite-cn",
+            "type": "remote",
+            "format": "binary",
+            "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
+            "download_detour": primary_group,
+            "update_interval": "7d"
+        }));
+        if opts.use_global_rules || emitted_cn_ip_srs {
+            rule_sets.push(json!({
+                "tag": "geoip-cn",
+                "type": "remote",
+                "format": "binary",
+                "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
+                "download_detour": primary_group,
+                "update_interval": "7d"
             }));
         }
     }
@@ -454,7 +538,7 @@ pub fn build_singbox_runtime_config(
     route_obj.insert("auto_detect_interface".into(), JsonValue::Bool(true));
     route_obj.insert(
         "default_domain_resolver".into(),
-        JsonValue::String("dns-direct".into()),
+        JsonValue::String("dns-node".into()),
     );
     route_obj.insert("rules".into(), JsonValue::Array(route_rules));
     route_obj.insert("final".into(), JsonValue::String(default_final.to_string()));
@@ -624,12 +708,46 @@ fn effective_custom_dns<'a>(
     }
 }
 
-/// Formats human-readable `(direct_dns_label, proxy_dns_label)` placeholders showing the exact
-/// DNS server currently in use by `sing-box` for the given settings and detected local DHCP DNS.
-pub fn effective_dns_labels(
+fn pick_safe_local_udp_ip(local_dns_servers: &[String], allow_ipv6: bool) -> &str {
+    const POLLUTED_PUBLIC_UDP: &[&str] = &[
+        "8.8.8.8",
+        "8.8.4.4",
+        "1.1.1.1",
+        "1.0.0.1",
+        "9.9.9.9",
+    ];
+    local_dns_servers
+        .iter()
+        .map(|s| s.trim())
+        .find(|s| {
+            if POLLUTED_PUBLIC_UDP.contains(s) {
+                return false;
+            }
+            match s.parse::<IpAddr>() {
+                Ok(IpAddr::V4(_)) => true,
+                Ok(IpAddr::V6(_)) => allow_ipv6,
+                Err(_) => false,
+            }
+        })
+        .unwrap_or("223.5.5.5")
+}
+
+fn effective_bootstrap_dns<'a>(
+    override_dns: bool,
+    bootstrap_dns: &'a [String],
+) -> Option<&'a str> {
+    override_dns
+        .then(|| bootstrap_dns.first().map(String::as_str))
+        .flatten()
+        .filter(|s| !is_dhcp_dns_token(s))
+}
+
+/// Formats human-readable `(direct_dns_label, proxy_dns_label, bootstrap_dns_label)` placeholders
+/// showing the exact DNS servers currently in use by `sing-box`.
+pub fn effective_dns_labels_all(
     settings: &crate::config::AppSettings,
     local_dhcp_dns: &[String],
-) -> (String, String) {
+) -> (String, String, String) {
     let effective_proxy_list = if !settings.proxy_dns.is_empty() {
         &settings.proxy_dns
     } else if !settings.overseas_dns.is_empty() {
@@ -644,35 +762,47 @@ pub fn effective_dns_labels(
         settings.anti_dns_leak,
         settings.dns_strategy,
     );
-    let dhcp_ip = local_dhcp_dns
+    let custom_bootstrap = effective_bootstrap_dns(settings.override_dns, &settings.bootstrap_dns);
+    let safe_local_ip = pick_safe_local_udp_ip(local_dhcp_dns, settings.ipv6);
+    let has_detected_safe = local_dhcp_dns
         .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .find(|s| s.parse::<IpAddr>().is_ok());
+        .any(|s| s.trim() == safe_local_ip);
+    let default_local_label = if has_detected_safe {
+        format!("当前: 本地 UDP ({safe_local_ip})")
+    } else {
+        format!("当前: 默认 {safe_local_ip}")
+    };
 
     let direct_label = match custom_direct {
         Some(s) => format!("当前: {}", s.trim()),
-        None => match dhcp_ip {
-            Some(ip) => format!("当前: 本地 UDP ({ip})"),
-            None => "当前: 默认 223.5.5.5".to_string(),
-        },
+        None => default_local_label.clone(),
     };
 
     let proxy_label = match custom_proxy {
         Some(s) if proxy_from_leak => format!("当前: {} (防泄露)", s.trim()),
-        Some(s) if settings.dns_strategy == DnsStrategy::FakeIp => {
-            format!("Fake-IP 优先 / 备用: {}", s.trim())
-        }
         Some(s) => format!("当前: {}", s.trim()),
-        None => match (settings.dns_strategy, dhcp_ip) {
-            (DnsStrategy::FakeIp, Some(ip)) => format!("当前: Fake-IP + {ip}"),
-            (DnsStrategy::FakeIp, None) => "当前: Fake-IP + 223.5.5.5".to_string(),
-            (DnsStrategy::RedirHost, Some(ip)) => format!("当前: 本地 UDP ({ip})"),
-            (DnsStrategy::RedirHost, None) => "当前: 默认 223.5.5.5".to_string(),
+        None => match settings.dns_strategy {
+            DnsStrategy::FakeIp => format!("当前: Fake-IP + {safe_local_ip}"),
+            DnsStrategy::RedirHost => default_local_label.clone(),
         },
     };
 
-    (direct_label, proxy_label)
+    let bootstrap_label = match custom_bootstrap {
+        Some(s) => format!("当前: {}", s.trim()),
+        None => default_local_label,
+    };
+
+    (direct_label, proxy_label, bootstrap_label)
+}
+
+/// Formats human-readable `(direct_dns_label, proxy_dns_label)` placeholders showing the exact
+/// DNS server currently in use by `sing-box` for the given settings and detected local DHCP DNS.
+pub fn effective_dns_labels(
+    settings: &crate::config::AppSettings,
+    local_dhcp_dns: &[String],
+) -> (String, String) {
+    let (d, p, _) = effective_dns_labels_all(settings, local_dhcp_dns);
+    (d, p)
 }
 
 /// Returns `(dns_server_json, used_domain_resolver)` so callers know whether `domain_resolver` is referenced.
@@ -1688,6 +1818,7 @@ proxies:
             tun_enable: true,
             tun_stack: TunStackMode::GVisor,
             dns_strategy: DnsStrategy::FakeIp,
+            host_has_ipv6: true,
             direct_rules: vec!["example.cn".into(), "PROCESS-NAME,chrome.exe".into()],
             anti_webrtc: true,
             ..Default::default()
@@ -1699,8 +1830,12 @@ proxies:
         assert_eq!(parsed["inbounds"][0]["mtu"].as_u64(), Some(1500));
         assert_eq!(parsed["inbounds"][0]["udp_timeout"].as_str(), Some("45s"));
         assert_eq!(parsed["inbounds"][0]["address"][0].as_str(), Some("172.19.0.1/30"));
+        assert_eq!(parsed["inbounds"][0]["address"][1].as_str(), Some("fdfe:dcba:9876::1/126"));
+        assert_eq!(parsed["inbounds"][0]["strict_route"].as_bool(), Some(true));
         assert!(parsed["inbounds"][0].get("sniff").is_none());
-        assert_eq!(parsed["dns"]["servers"][2]["type"].as_str(), Some("fakeip"));
+        assert_eq!(parsed["dns"]["servers"][2]["tag"].as_str(), Some("dns-node"));
+        assert_eq!(parsed["dns"]["servers"][3]["type"].as_str(), Some("fakeip"));
+        assert_eq!(parsed["route"]["default_domain_resolver"].as_str(), Some("dns-node"));
         assert_eq!(parsed["dns"]["final"].as_str(), Some("dns-proxy"));
         assert_eq!(
             parsed["experimental"]["clash_api"]["external_controller"].as_str(),
@@ -1830,15 +1965,18 @@ proxies:
         assert_eq!(parsed_leak_redir["dns"]["servers"][0]["type"].as_str(), Some("tcp"));
         assert_eq!(parsed_leak_redir["dns"]["servers"][0]["detour"].as_str(), Some("PROXY"));
 
-        // 3. override_dns=true with domain-based QUIC + DoH emits clean direct/proxy bootstraps
+        // 3. override_dns=true with domain-based QUIC + DoH + dedicated bootstrap_dns
         let opts_on = RuntimeConfigOptions {
             controller_addr: "127.0.0.1:19092".into(),
             controller_secret: "sec".into(),
             tun_enable: true,
+            dns_strategy: DnsStrategy::FakeIp,
             override_dns: true,
             direct_dns: vec!["quic://dns.alidns.com".into()],
             proxy_dns: vec!["https://dns.google/dns-query".into()],
-            local_dns_servers: vec!["192.168.1.1".into()],
+            bootstrap_dns: vec!["https://223.5.5.5/dns-query".into()],
+            subscription_domains: vec!["sub.example.com".into()],
+            local_dns_servers: vec!["8.8.8.8".into(), "192.168.1.1".into()],
             ..Default::default()
         };
         let res_on = build_singbox_runtime_config(yaml, &opts_on).unwrap();
@@ -1856,6 +1994,18 @@ proxies:
             parsed_on["dns"]["servers"][1]["domain_resolver"].as_str(),
             Some("dns-local")
         );
+        // Dedicated node/subscription DNS isolated from dns-direct
+        assert_eq!(parsed_on["dns"]["servers"][2]["tag"].as_str(), Some("dns-node"));
+        assert_eq!(parsed_on["dns"]["servers"][2]["type"].as_str(), Some("https"));
+        assert_eq!(parsed_on["dns"]["servers"][2]["server"].as_str(), Some("223.5.5.5"));
+        assert_eq!(parsed_on["route"]["default_domain_resolver"].as_str(), Some("dns-node"));
+        let dns_rules_on = parsed_on["dns"]["rules"].as_array().unwrap();
+        assert!(dns_rules_on.iter().any(|r| {
+            r.get("server").and_then(|v| v.as_str()) == Some("dns-node")
+                && r.get("domain")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| a.iter().any(|d| d == "sub.example.com"))
+        }));
         let servers_on = parsed_on["dns"]["servers"].as_array().unwrap();
         assert!(servers_on.iter().any(|s| {
             s["tag"].as_str() == Some("dns-local")
@@ -1867,6 +2017,15 @@ proxies:
                 && s["type"].as_str() == Some("tcp")
                 && s["server"].as_str() == Some("1.1.1.1")
                 && s["detour"].as_str() == Some("PROXY")
+        }));
+        // Custom proxy DNS with override_dns=true must NOT be swallowed by Fake-IP!
+        assert!(!servers_on.iter().any(|s| s["type"].as_str() == Some("fakeip")));
+        let rules_on = parsed_on["route"]["rules"].as_array().unwrap();
+        assert!(rules_on.iter().any(|r| {
+            r.get("action").and_then(|v| v.as_str()) == Some("reject")
+                && r.get("domain")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| a.iter().any(|d| d == "dns.google") && a.iter().any(|d| d == "dns.alidns.com"))
         }));
     }
 
@@ -1900,7 +2059,7 @@ proxies:
                 "当前: Fake-IP + 192.168.1.1".to_string()
             )
         );
-        // Fake-IP + custom proxy DNS clarifies Fake-IP precedence
+        // Fake-IP + override_dns + custom proxy DNS activates custom proxy DNS directly
         s.override_dns = true;
         s.direct_dns = vec!["quic://dns.alidns.com".to_string()];
         s.proxy_dns = vec!["https://dns.google/dns-query".to_string()];
@@ -1908,7 +2067,7 @@ proxies:
             effective_dns_labels(&s, &dhcp),
             (
                 "当前: quic://dns.alidns.com".to_string(),
-                "Fake-IP 优先 / 备用: https://dns.google/dns-query".to_string()
+                "当前: https://dns.google/dns-query".to_string()
             )
         );
         // RedirHost without override_dns or anti-DNS-leak
@@ -2004,7 +2163,14 @@ proxies:
                 override_dns,
                 direct_dns,
                 proxy_dns,
+                bootstrap_dns: if override_dns {
+                    vec!["https://223.5.5.5/dns-query".to_string()]
+                } else {
+                    vec![]
+                },
+                subscription_domains: vec!["sub.example.com".to_string()],
                 local_dns_servers: vec!["192.168.1.1".into()],
+                host_has_ipv6: idx != 0,
                 use_global_rules: use_global,
                 global_rules_yaml: use_global
                     .then(|| crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.to_string()),

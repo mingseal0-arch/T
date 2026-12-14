@@ -87,6 +87,7 @@ impl ConnSort {
 pub enum DnsKind {
     Direct,
     Proxy,
+    Bootstrap,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,6 +248,7 @@ pub enum Message {
     DnsLogsLoaded(Vec<String>),
     HelperStateRefreshed(HelperServiceState, Option<String>),
     NetworkFingerprintChecked(u64),
+    NetworkDnsChanged(Vec<String>),
     OpenSettingsModal(SettingsModal),
     CloseSettingsModal,
     RefreshLocalProcesses,
@@ -262,7 +264,9 @@ pub enum Message {
     ToggleOverrideDns,
     DirectDnsInputChanged(String),
     ProxyDnsInputChanged(String),
+    BootstrapDnsInputChanged(String),
     AddDnsEntry(DnsKind),
+    PromoteDnsEntry(DnsKind, String),
     RemoveDnsEntry(DnsKind, String),
     ToggleAntiWebrtc,
     ToggleAntiDnsLeak,
@@ -409,6 +413,7 @@ pub struct TApp {
     pub(super) rule_test_result: Option<String>,
     pub(super) direct_dns_draft: String,
     pub(super) proxy_dns_draft: String,
+    pub(super) bootstrap_dns_draft: String,
     pub(super) system_dhcp_dns: Vec<String>,
     pub(super) node_query: String,
     pub(super) connections: Vec<t_core::engine::ActiveConnection>,
@@ -514,6 +519,7 @@ impl TApp {
             rule_test_result: None,
             direct_dns_draft: String::new(),
             proxy_dns_draft: String::new(),
+            bootstrap_dns_draft: String::new(),
             system_dhcp_dns: t_core::win_net::detect_local_dhcp_dns(),
             node_query: String::new(),
             connections: Vec::new(),
@@ -1758,9 +1764,18 @@ impl TApp {
             Message::ToggleDnsStrategy => {
                 self.settings.dns_strategy = self.settings.dns_strategy.toggled();
                 self.save_settings_quiet();
+                let custom_proxy_overrides_fakeip = self.settings.dns_strategy
+                    == t_core::config::DnsStrategy::FakeIp
+                    && self.settings.override_dns
+                    && !self.settings.proxy_dns.is_empty();
                 self.banner_msg = Some((
                     false,
-                    format!("DNS 模式已切换为 {}", self.settings.dns_strategy.label()),
+                    if custom_proxy_overrides_fakeip {
+                        "已切换为 Fake-IP（当前已配置自定义代理 DNS，海外解析将由该 DNS 直接完成）"
+                            .to_string()
+                    } else {
+                        format!("DNS 模式已切换为 {}", self.settings.dns_strategy.label())
+                    },
                 ));
                 self.toggle_and_reconnect(|_| {});
             }
@@ -1888,17 +1903,32 @@ impl TApp {
                     let engine = self.engine.clone();
                     self.perform(
                         async move {
-                            // Clear half-open/stale sockets after network change or sleep/wake.
+                            // Clear half-open/stale sockets and flush Windows DNS cache, then
+                            // re-detect the new network's physical NIC DNS IP.
                             let _ = engine.close_all_connections().await;
-                            let _ = tokio::task::spawn_blocking(
-                                t_core::win_net::flush_windows_dns_cache,
-                            )
-                            .await;
+                            tokio::task::spawn_blocking(|| {
+                                t_core::win_net::flush_windows_dns_cache();
+                                t_core::win_net::detect_local_dhcp_dns()
+                            })
+                            .await
+                            .unwrap_or_default()
                         },
-                        |_| Message::Noop,
+                        Message::NetworkDnsChanged,
                     );
                 } else if self.last_net_fingerprint == 0 {
                     self.last_net_fingerprint = net_fp;
+                }
+            }
+            Message::NetworkDnsChanged(new_dns) => {
+                let dns_changed = new_dns != self.system_dhcp_dns;
+                self.system_dhcp_dns = new_dns;
+                // If the user switched Wi-Fi / hotspot and the physical NIC's local gateway DNS IP
+                // changed (e.g. 192.168.1.1 -> 172.20.10.1), silently rebuild the sing-box config
+                // so `dns-local` / `dns-node` / `dns-direct` never stall querying a dead gateway IP.
+                if dns_changed && self.is_connected() {
+                    if let Some(raw_yaml) = self.active_raw_yaml.clone() {
+                        return self.start_connect_internal(raw_yaml, false);
+                    }
                 }
             }
             Message::OpenSettingsModal(modal) => {
@@ -2050,16 +2080,21 @@ impl TApp {
             Message::ProxyDnsInputChanged(v) => {
                 self.proxy_dns_draft = v;
             }
+            Message::BootstrapDnsInputChanged(v) => {
+                self.bootstrap_dns_draft = v;
+            }
             Message::AddDnsEntry(kind) => {
                 let raw = match kind {
                     DnsKind::Direct => &self.direct_dns_draft,
                     DnsKind::Proxy => &self.proxy_dns_draft,
+                    DnsKind::Bootstrap => &self.bootstrap_dns_draft,
                 };
                 match t_core::global_rules::normalize_dns_entry(raw) {
                     Ok(entry) => {
                         let (list, label) = match kind {
                             DnsKind::Direct => (&mut self.settings.direct_dns, "直连 DNS"),
                             DnsKind::Proxy => (&mut self.settings.proxy_dns, "代理 DNS"),
+                            DnsKind::Bootstrap => (&mut self.settings.bootstrap_dns, "节点/订阅 DNS"),
                         };
                         let already_primary = list.first().is_some_and(|x| x == &entry);
                         if !already_primary {
@@ -2071,6 +2106,7 @@ impl TApp {
                         match kind {
                             DnsKind::Direct => self.direct_dns_draft.clear(),
                             DnsKind::Proxy => self.proxy_dns_draft.clear(),
+                            DnsKind::Bootstrap => self.bootstrap_dns_draft.clear(),
                         }
                         if already_primary {
                             self.banner_msg = Some((false, format!("该{label}已是当前主用 DNS")));
@@ -2093,10 +2129,39 @@ impl TApp {
                     Err(e) => self.banner_msg = Some((true, e)),
                 }
             }
+            Message::PromoteDnsEntry(kind, entry) => {
+                let (list, label) = match kind {
+                    DnsKind::Direct => (&mut self.settings.direct_dns, "直连 DNS"),
+                    DnsKind::Proxy => (&mut self.settings.proxy_dns, "代理 DNS"),
+                    DnsKind::Bootstrap => (&mut self.settings.bootstrap_dns, "节点/订阅 DNS"),
+                };
+                if list.first().is_some_and(|x| x == &entry) {
+                    return;
+                }
+                if list.contains(&entry) {
+                    list.retain(|x| x != &entry);
+                    list.insert(0, entry);
+                    self.save_settings_quiet();
+                    self.banner_msg = Some((
+                        false,
+                        if self.is_connected() && self.settings.override_dns {
+                            format!("已切换主用{label}，正在重新应用…")
+                        } else {
+                            format!("已切换主用{label}")
+                        },
+                    ));
+                    if self.is_connected() && self.settings.override_dns {
+                        if let Some(raw) = self.active_raw_yaml.clone() {
+                            return self.start_connect(raw);
+                        }
+                    }
+                }
+            }
             Message::RemoveDnsEntry(kind, entry) => {
                 let list = match kind {
                     DnsKind::Direct => &mut self.settings.direct_dns,
                     DnsKind::Proxy => &mut self.settings.proxy_dns,
+                    DnsKind::Bootstrap => &mut self.settings.bootstrap_dns,
                 };
                 list.retain(|x| x != &entry);
                 self.save_settings_quiet();

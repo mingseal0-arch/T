@@ -1,3 +1,20 @@
+# T v0.3.7
+
+Windows x64 轻量级纯 TUN 网络代理客户端（修复直连/内网域名本地 DNS 路由、WFP 冲突自动诊断与超长 DNS 标签截断布局）。
+
+## v0.3.7 核心更新
+
+- **修复直连规则与内网域名走非本地 DNS 的问题**：
+  - 检测到物理网卡本地 DNS 时，用户配置的「直连地址 / 域名（`direct_rules`）」及常见内网后缀（`local`、`lan`、`home.arpa`、`internal`、`intranet`、`corp`、`localdomain`）强制走物理网卡本地 UDP DNS（`dns-local`），即便配置了自定义公网直连 DoH/QUIC DNS 也不影响企业内网/分域解析；
+  - 将 `direct_rules` 与内网后缀 DNS 规则优先级提升至 `clash_mode: "direct"` 与 `clash_mode: "global"` 之前，与路由规则优先级保持一致。
+- **Windows IPv6 探测加固与第三方 WFP 代理冲突自动检测**：
+  - `has_operational_ipv6()` 收紧为仅识别优选全局单播 IPv6（`2000::/3` + `IpDadStatePreferred`），避免未连接虚拟网卡的静态 ULA 地址（如 `fd00::/8`）在纯 IPv4 环境下误触发 Wintun 双栈绑定；
+  - 新增本地 `IP_UNICAST_IF`（`WSAEADDRNOTAVAIL` / 错误 `10049`）与内核日志冲突检测，集成至「环境冲突体检」及连接后节点探测失败提示，精准定位 AdGuard VPN 等第三方 WFP 重定向冲突。
+- **修复超长 DNS / 规则标签遮挡删除按钮**：
+  - 为主用/非主用 DNS 标签与可删除规则标签增加最大宽度约束、视觉截断（`…`）及悬停完整地址 Tooltip，固定右侧 `×` 删除按钮永不溢出裁切。
+
+---
+
 # T v0.3.6
 
 Windows x64 轻量级纯 TUN 网络代理客户端（全面根治代理与自定义 DoH/QUIC DNS 绕过，新增独立节点/订阅 DNS 与切网自动恢复）。

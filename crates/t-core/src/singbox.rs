@@ -142,6 +142,25 @@ pub fn build_singbox_runtime_config(
     // avoid GFW-polluted plaintext public UDP DNS by picking a safe local physical-NIC IPv4
     // (falling back to 223.5.5.5).
     let local_udp_ip = pick_safe_local_udp_ip(&opts.local_dns_servers, opts.ipv6);
+    let has_detected_local_dns = opts
+        .local_dns_servers
+        .iter()
+        .any(|s| s.trim() == local_udp_ip);
+    let direct_domains: Vec<String> = opts
+        .direct_rules
+        .iter()
+        .filter_map(|raw| extract_domain_rule(raw))
+        .collect();
+    // When the user configures a custom (typically public/encrypted) `direct_dns` while a local
+    // physical-NIC DNS was detected (e.g. corporate/router DNS 192.168.1.205), resolve user
+    // `direct_rules` domains and local intranet suffixes via `dns-local` so internal/split-horizon
+    // domains never query non-local public DNS servers.
+    let use_local_for_direct_rules = custom_direct.is_some() && has_detected_local_dns;
+    let direct_rules_dns_tag = if use_local_for_direct_rules {
+        "dns-local"
+    } else {
+        "dns-direct"
+    };
 
     let (direct_dns_server, direct_needs_bootstrap) = build_singbox_dns_server(
         "dns-direct",
@@ -168,7 +187,7 @@ pub fn build_singbox_runtime_config(
     );
 
     let mut dns_servers = vec![proxy_dns_server, direct_dns_server, node_dns_server];
-    if direct_needs_bootstrap || node_needs_bootstrap {
+    if direct_needs_bootstrap || node_needs_bootstrap || use_local_for_direct_rules {
         dns_servers.push(json!({
             "tag": "dns-local",
             "type": "udp",
@@ -226,6 +245,29 @@ pub fn build_singbox_runtime_config(
             "server": "dns-node"
         }));
     }
+    // User-pinned `direct_rules` domains (e.g. corporate intranet/split-horizon domains) and
+    // standard local intranet suffixes take precedence over `clash_mode: direct/global` and
+    // resolve via the physical NIC's local DNS (`dns-local` when custom `direct_dns` is active).
+    if !direct_domains.is_empty() {
+        dns_rules.push(json!({
+            "domain_suffix": direct_domains,
+            "server": direct_rules_dns_tag
+        }));
+    }
+    if has_detected_local_dns {
+        dns_rules.push(json!({
+            "domain_suffix": [
+                "local",
+                "lan",
+                "home.arpa",
+                "internal",
+                "intranet",
+                "corp",
+                "localdomain"
+            ],
+            "server": direct_rules_dns_tag
+        }));
+    }
     dns_rules.push(json!({
         "clash_mode": "direct",
         "server": "dns-direct"
@@ -248,18 +290,6 @@ pub fn build_singbox_runtime_config(
         "server": "dns-proxy"
     }));
 
-    // Ensure user direct_rules domains resolve via dns-direct (critical under FakeIP for intranet domains).
-    let direct_domains: Vec<String> = opts
-        .direct_rules
-        .iter()
-        .filter_map(|raw| extract_domain_rule(raw))
-        .collect();
-    if !direct_domains.is_empty() {
-        dns_rules.push(json!({
-            "domain_suffix": direct_domains,
-            "server": "dns-direct"
-        }));
-    }
     // Ensure user proxy_rules domains resolve via FakeIP / dns-proxy even if present in geosite-cn.
     let proxy_domains: Vec<String> = opts
         .proxy_rules
@@ -2027,6 +2057,59 @@ proxies:
                     .and_then(|v| v.as_array())
                     .is_some_and(|a| a.iter().any(|d| d == "dns.google") && a.iter().any(|d| d == "dns.alidns.com"))
         }));
+
+        // 4. User direct_rules domains and intranet suffixes ALWAYS resolve via physical-NIC
+        //    `dns-local` (even when custom public `direct_dns` is set and before direct/global modes).
+        let opts_intranet = RuntimeConfigOptions {
+            controller_addr: "127.0.0.1:19092".into(),
+            controller_secret: "sec".into(),
+            tun_enable: true,
+            dns_strategy: DnsStrategy::FakeIp,
+            override_dns: true,
+            direct_dns: vec!["223.5.5.5".into()],
+            direct_rules: vec!["mingseal.com".into(), "atrust.mingseal.com".into()],
+            local_dns_servers: vec!["192.168.1.205".into()],
+            ..Default::default()
+        };
+        let res_intranet = build_singbox_runtime_config(yaml, &opts_intranet).unwrap();
+        let parsed_intranet: JsonValue = serde_json::from_str(&res_intranet.json).unwrap();
+        let servers_intranet = parsed_intranet["dns"]["servers"].as_array().unwrap();
+        assert!(servers_intranet.iter().any(|s| {
+            s["tag"].as_str() == Some("dns-local")
+                && s["type"].as_str() == Some("udp")
+                && s["server"].as_str() == Some("192.168.1.205")
+        }));
+        let dns_rules_intranet = parsed_intranet["dns"]["rules"].as_array().unwrap();
+        let direct_rule_pos = dns_rules_intranet
+            .iter()
+            .position(|r| {
+                r.get("server").and_then(|v| v.as_str()) == Some("dns-local")
+                    && r.get("domain_suffix")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| a.iter().any(|d| d == "mingseal.com") && a.iter().any(|d| d == "atrust.mingseal.com"))
+            })
+            .expect("direct_rules domains must resolve via dns-local");
+        let intranet_tld_pos = dns_rules_intranet
+            .iter()
+            .position(|r| {
+                r.get("server").and_then(|v| v.as_str()) == Some("dns-local")
+                    && r.get("domain_suffix")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| a.iter().any(|d| d == "local") && a.iter().any(|d| d == "internal"))
+            })
+            .expect("intranet suffixes must resolve via dns-local");
+        let clash_direct_pos = dns_rules_intranet
+            .iter()
+            .position(|r| r.get("clash_mode").and_then(|v| v.as_str()) == Some("direct"))
+            .expect("clash_mode direct rule present");
+        let clash_global_pos = dns_rules_intranet
+            .iter()
+            .position(|r| r.get("clash_mode").and_then(|v| v.as_str()) == Some("global"))
+            .expect("clash_mode global rule present");
+        assert!(direct_rule_pos < clash_direct_pos);
+        assert!(direct_rule_pos < clash_global_pos);
+        assert!(intranet_tld_pos < clash_direct_pos);
+        assert!(intranet_tld_pos < clash_global_pos);
     }
 
     #[test]
@@ -2169,6 +2252,7 @@ proxies:
                     vec![]
                 },
                 subscription_domains: vec!["sub.example.com".to_string()],
+                direct_rules: vec!["corp.example.com".to_string()],
                 local_dns_servers: vec!["192.168.1.1".into()],
                 host_has_ipv6: idx != 0,
                 use_global_rules: use_global,

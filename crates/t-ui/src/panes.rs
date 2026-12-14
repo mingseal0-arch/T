@@ -1307,8 +1307,11 @@ fn removable_chip(
     on_remove: Message,
 ) -> AnyElement {
     let p = s.pal;
+    let display = truncate_visual(&label, 34);
+    let truncated = display != label;
     view()
         .h(s.p(22.))
+        .max_w(s.p(306.))
         .pl(s.p(7.))
         .pr(s.p(4.))
         .flex_row()
@@ -1318,11 +1321,25 @@ fn removable_chip(
         .border(s.p(1.))
         .border_color(border_color)
         .bg(p.input_bg)
-        .child(s.text(label.clone(), 11.5, text_color, false).number_of_lines(1))
+        .overflow_hidden()
+        .child(
+            s.text(display, 11.5, text_color, false)
+                .number_of_lines(1)
+                .min_w(px(0.))
+                .flex_shrink(1.)
+                .overflow_hidden()
+                .when(truncated, |v| {
+                    v.tooltip(
+                        s.text(label.clone(), 11.5, p.text_primary, false)
+                            .bg(p.surface_card),
+                    )
+                }),
+        )
         .child(
             button()
                 .w(s.p(16.))
                 .h(s.p(16.))
+                .flex_shrink_0()
                 .items_center()
                 .justify_center()
                 .accessibility_label(format!("移除 {label}"))
@@ -2109,9 +2126,12 @@ pub fn settings_modal(s: Style) -> AnyElement {
                                     Message::RemoveDnsEntry(dns_kind, rm),
                                 ));
                             } else {
+                                let display = truncate_visual(&item, 34);
+                                let truncated = display != item;
                                 row = row.child(
                                     view()
                                         .h(s.p(22.))
+                                        .max_w(s.p(306.))
                                         .pl(s.p(7.))
                                         .pr(s.p(4.))
                                         .flex_row()
@@ -2121,14 +2141,24 @@ pub fn settings_modal(s: Style) -> AnyElement {
                                         .border(s.p(1.))
                                         .border_color(p.border)
                                         .bg(p.input_bg)
+                                        .overflow_hidden()
                                         .child(
                                             button()
+                                                .min_w(px(0.))
+                                                .flex_shrink(1.)
+                                                .overflow_hidden()
                                                 .accessibility_label(format!("设为主用 {item}"))
+                                                .when(truncated, |v| {
+                                                    v.tooltip(
+                                                        s.text(item.clone(), 11.5, p.text_primary, false)
+                                                            .bg(p.surface_card),
+                                                    )
+                                                })
                                                 .on_press(Ui::get().action(
                                                     Message::PromoteDnsEntry(dns_kind, promote),
                                                 ))
                                                 .child(
-                                                    s.text(item.clone(), 11.5, p.text_secondary, false)
+                                                    s.text(display, 11.5, p.text_secondary, false)
                                                         .number_of_lines(1),
                                                 ),
                                         )
@@ -2136,6 +2166,7 @@ pub fn settings_modal(s: Style) -> AnyElement {
                                             button()
                                                 .w(s.p(16.))
                                                 .h(s.p(16.))
+                                                .flex_shrink_0()
                                                 .items_center()
                                                 .justify_center()
                                                 .accessibility_label(format!("移除 {item}"))

@@ -1,6 +1,6 @@
 ; T Windows Installer (Inno Setup 6, lzma2/ultra64 solid compression)
 ; Built via CI:
-;   ISCC /DAppVersion=0.3.6 /DSourceDir=..\dist\T /DOutputDir=..\dist installer\T.iss
+;   ISCC /DAppVersion=0.3.7 /DSourceDir=..\dist\T /DOutputDir=..\dist installer\T.iss
 ;
 ; Upgrading installs over the existing folder using the same AppId while leaving
 ; %LOCALAPPDATA%\T user settings and subscriptions untouched.

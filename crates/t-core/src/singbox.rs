@@ -123,22 +123,19 @@ pub fn build_singbox_runtime_config(
         opts.direct_dns.first().map(String::as_str),
         None,
         Some("dns-local"),
-        true,
     );
     let (proxy_dns_server, _) = build_singbox_dns_server(
         "dns-proxy",
         opts.proxy_dns.first().map(String::as_str),
         Some(&primary_group),
         Some("dns-direct"),
-        false,
     );
 
     let mut dns_servers = vec![proxy_dns_server, direct_dns_server];
     if direct_needs_bootstrap {
         dns_servers.push(json!({
             "tag": "dns-local",
-            "type": "udp",
-            "server": "223.5.5.5"
+            "type": "dhcp"
         }));
     }
     if opts.dns_strategy == DnsStrategy::FakeIp {
@@ -503,12 +500,13 @@ fn split_host_and_port(raw: &str) -> (String, Option<u16>) {
 }
 
 /// Returns `(dns_server_json, used_domain_resolver)` so callers know whether `domain_resolver` is referenced.
+/// By default (when no custom DNS is configured), uses local physical-NIC DNS (`type: "dhcp"`)
+/// so all DNS stays local unless the user explicitly configures custom DNS servers.
 fn build_singbox_dns_server(
     tag: &str,
     raw: Option<&str>,
     detour: Option<&str>,
     domain_resolver: Option<&str>,
-    default_local: bool,
 ) -> (JsonValue, bool) {
     let trimmed = raw
         .map(str::trim)
@@ -522,18 +520,9 @@ fn build_singbox_dns_server(
 
     let mut fallback_local = false;
     match trimmed {
-        None if default_local => {
-            // Fast IP-based direct UDP DNS (5-15ms) avoids Windows `dhcp` DHCPINFORM stalls
-            // and never loops back through Wintun `hijack-dns`.
-            obj.insert("type".into(), JsonValue::String("udp".into()));
-            obj.insert("server".into(), JsonValue::String("223.5.5.5".into()));
-            fallback_local = true;
-        }
         None => {
-            // `dns-proxy` already detours through the encrypted proxy tunnel; using TCP DNS
-            // avoids a redundant inner TLS+HTTP/2 handshake (+150-300ms) and works on all nodes.
-            obj.insert("type".into(), JsonValue::String("tcp".into()));
-            obj.insert("server".into(), JsonValue::String("1.1.1.1".into()));
+            obj.insert("type".into(), JsonValue::String("dhcp".into()));
+            fallback_local = true;
         }
         Some(s) if s.to_ascii_lowercase().starts_with("dhcp://") => {
             obj.insert("type".into(), JsonValue::String("dhcp".into()));
@@ -610,8 +599,7 @@ fn build_singbox_dns_server(
             let authority = rest.split('/').next().unwrap_or(rest);
             let (host, port) = split_host_and_port(authority);
             if host.is_empty() {
-                obj.insert("type".into(), JsonValue::String("udp".into()));
-                obj.insert("server".into(), JsonValue::String("223.5.5.5".into()));
+                obj.insert("type".into(), JsonValue::String("dhcp".into()));
                 fallback_local = true;
             } else {
                 obj.insert("type".into(), JsonValue::String("udp".into()));

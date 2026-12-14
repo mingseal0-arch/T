@@ -906,17 +906,24 @@ pub fn current_network_fingerprint() -> u64 {
     0
 }
 
-/// Returns `true` if the host currently has at least one non-loopback, non-link-local IPv6 unicast
-/// address outside our TUN ULA (`fdfe:dcba::/32`). Used to decide whether to attach an IPv6 address
-/// to Wintun when IPv6 proxying is disabled (captures dual-stack IPv6 bypasses without failing on
-/// IPv6-disabled Windows hosts).
+/// Returns `true` for global unicast IPv6 addresses (`2000::/3`), excluding unspecified (`::`),
+/// loopback (`::1`), link-local (`fe80::/10`), and ULA (`fc00::/7`, such as disconnected VPN
+/// adapters or our own Wintun `fdfe:dcba::/32`).
+fn is_global_unicast_ipv6(b: [u8; 16]) -> bool {
+    (b[0] & 0xe0) == 0x20
+}
+
+/// Returns `true` if the host currently has at least one preferred global unicast IPv6 (`2000::/3`)
+/// address. Used to decide whether to attach an IPv6 address to Wintun when IPv6 proxying is
+/// disabled (captures dual-stack IPv6 bypasses without false positives from disconnected virtual
+/// adapters holding static ULAs such as `fd00::/8`, and without failing on IPv6-disabled hosts).
 #[cfg(windows)]
 pub fn has_operational_ipv6() -> bool {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         FreeMibTable, GetUnicastIpAddressTable, MIB_UNICASTIPADDRESS_ROW,
         MIB_UNICASTIPADDRESS_TABLE,
     };
-    use windows_sys::Win32::Networking::WinSock::AF_INET6;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET6, IpDadStatePreferred};
 
     unsafe {
         let mut ip_table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
@@ -929,15 +936,9 @@ pub fn has_operational_ipv6() -> bool {
             num,
         );
         let found = rows.iter().any(|row| {
-            if row.Address.si_family != AF_INET6 {
-                return false;
-            }
-            let b = row.Address.Ipv6.sin6_addr.u.Byte;
-            let is_unspecified = b.iter().all(|&x| x == 0);
-            let is_loopback = b == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-            let is_link_local = b[0] == 0xfe && (b[1] & 0xc0) == 0x80;
-            let is_own_tun = b[0] == 0xfd && b[1] == 0xfe && b[2] == 0xdc && b[3] == 0xba;
-            !is_unspecified && !is_loopback && !is_link_local && !is_own_tun
+            row.Address.si_family == AF_INET6
+                && row.DadState == IpDadStatePreferred
+                && is_global_unicast_ipv6(row.Address.Ipv6.sin6_addr.u.Byte)
         });
         FreeMibTable(ip_table as *const _);
         found
@@ -947,6 +948,147 @@ pub fn has_operational_ipv6() -> bool {
 #[cfg(not(windows))]
 pub fn has_operational_ipv6() -> bool {
     false
+}
+
+/// Probes whether a third-party Windows WFP loopback redirector (e.g. another VPN / AdGuard VPN /
+/// transparent proxy) breaks outbound TCP sockets pinned to the physical NIC via `IP_UNICAST_IF`
+/// (`WSAEADDRNOTAVAIL` / error 10049: "The requested address is not valid in its context").
+///
+/// Only touches the local physical IPv4 default gateway (`<gw>:80`, 250ms non-blocking timeout),
+/// never sends traffic to the internet, and only returns `Some(...)` on exact `WSAEADDRNOTAVAIL`.
+#[cfg(windows)]
+pub fn probe_unicast_if_wfp_conflict() -> Option<String> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
+    };
+    use windows_sys::Win32::Networking::WinSock::{
+        closesocket, connect, getsockopt, ioctlsocket, select, setsockopt, socket, AF_INET,
+        FD_SET, FIONBIO, INVALID_SOCKET, IPPROTO_IP, IPPROTO_TCP, IP_UNICAST_IF, SOCKADDR,
+        SOCKADDR_IN, SOCKET_ERROR, SOCK_STREAM, SOL_SOCKET, SO_ERROR, TIMEVAL, WSAEADDRNOTAVAIL,
+        WSAEWOULDBLOCK, WSAGetLastError,
+    };
+
+    // Ensure Winsock is initialized via Rust stdlib without leaking WSAStartup/WSACleanup pairs.
+    let _ = std::net::UdpSocket::bind("127.0.0.1:0");
+
+    let (if_index, gw_s_addr) = unsafe {
+        let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+        if GetIpForwardTable2(AF_INET, &mut table) != 0 || table.is_null() {
+            return None;
+        }
+        let num = (*table).NumEntries as usize;
+        let rows = std::slice::from_raw_parts(
+            (*table).Table.as_ptr() as *const MIB_IPFORWARD_ROW2,
+            num,
+        );
+        let mut best: Option<(u32, u32, u32)> = None;
+        for row in rows {
+            if row.DestinationPrefix.PrefixLength != 0
+                || row.NextHop.si_family != AF_INET
+                || row.InterfaceIndex == 0
+            {
+                continue;
+            }
+            let addr = row.NextHop.Ipv4.sin_addr.S_un.S_addr;
+            let octets = addr.to_ne_bytes();
+            // Skip on-link (0.0.0.0), loopback (127.x), and our own Wintun subnet (172.19.0.x).
+            if addr == 0
+                || octets[0] == 127
+                || (octets[0] == 172 && octets[1] == 19 && octets[2] == 0)
+            {
+                continue;
+            }
+            let metric = row.Metric;
+            if best.is_none_or(|(m, _, _)| metric < m) {
+                best = Some((metric, row.InterfaceIndex, addr));
+            }
+        }
+        FreeMibTable(table as *const _);
+        let (_, idx, gw) = best?;
+        (idx, gw)
+    };
+
+    unsafe {
+        let sock = socket(AF_INET as i32, SOCK_STREAM, IPPROTO_TCP);
+        if sock == INVALID_SOCKET {
+            return None;
+        }
+
+        let mut nonblocking: u32 = 1;
+        let _ = ioctlsocket(sock, FIONBIO, &mut nonblocking);
+
+        // Windows IP_UNICAST_IF expects the interface index in network byte order (big-endian).
+        let if_be: u32 = if_index.to_be();
+        if setsockopt(
+            sock,
+            IPPROTO_IP,
+            IP_UNICAST_IF,
+            (&if_be as *const u32) as *const u8,
+            std::mem::size_of::<u32>() as i32,
+        ) != 0
+        {
+            closesocket(sock);
+            return None;
+        }
+
+        let mut dst: SOCKADDR_IN = std::mem::zeroed();
+        dst.sin_family = AF_INET;
+        dst.sin_port = 80u16.to_be();
+        dst.sin_addr.S_un.S_addr = gw_s_addr;
+
+        let mut err_code: i32 = 0;
+        let rc = connect(
+            sock,
+            (&dst as *const SOCKADDR_IN) as *const SOCKADDR,
+            std::mem::size_of::<SOCKADDR_IN>() as i32,
+        );
+        if rc == SOCKET_ERROR {
+            let last = WSAGetLastError();
+            if last == WSAEADDRNOTAVAIL {
+                err_code = last;
+            } else if last == WSAEWOULDBLOCK {
+                let mut write_set: FD_SET = std::mem::zeroed();
+                write_set.fd_count = 1;
+                write_set.fd_array[0] = sock;
+                let mut except_set: FD_SET = std::mem::zeroed();
+                except_set.fd_count = 1;
+                except_set.fd_array[0] = sock;
+                let tv = TIMEVAL {
+                    tv_sec: 0,
+                    tv_usec: 250_000,
+                };
+                if select(0, std::ptr::null_mut(), &mut write_set, &mut except_set, &tv) > 0 {
+                    let mut so_err: i32 = 0;
+                    let mut len = std::mem::size_of::<i32>() as i32;
+                    if getsockopt(
+                        sock,
+                        SOL_SOCKET,
+                        SO_ERROR,
+                        (&mut so_err as *mut i32) as *mut u8,
+                        &mut len,
+                    ) == 0
+                    {
+                        err_code = so_err;
+                    }
+                }
+            }
+        }
+        closesocket(sock);
+
+        if err_code == WSAEADDRNOTAVAIL {
+            Some(
+                "检测到第三方 WFP 网络代理/VPN 驱动（如 AdGuard VPN 等）拦截了物理网卡出站绑定（错误 10049），会导致内核无法连接任何节点与直连地址；请退出/暂停该软件，或将 sing-box.exe 加入其排除列表"
+                    .to_string(),
+            )
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn probe_unicast_if_wfp_conflict() -> Option<String> {
+    None
 }
 
 /// Starts the installed `TTunHelper` service on demand without UAC (requires SDDL `SERVICE_START`
@@ -1058,4 +1200,51 @@ pub fn call_helper_pipe(_req: &crate::helper_proto::HelperPipeRequest) -> Result
 #[cfg(windows)]
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv6Addr;
+
+    #[test]
+    fn global_unicast_ipv6_excludes_ula_link_local_loopback_and_tun() {
+        // Disconnected virtual NIC ULA (e.g. aTrustVNIC)
+        assert!(!is_global_unicast_ipv6(
+            "fd53:414e:4746:4f52:2f87:7730:a0de:c924"
+                .parse::<Ipv6Addr>()
+                .unwrap()
+                .octets()
+        ));
+        // Own Wintun ULA
+        assert!(!is_global_unicast_ipv6(
+            "fdfe:dcba:9876::1".parse::<Ipv6Addr>().unwrap().octets()
+        ));
+        // Link-local, loopback, unspecified, multicast
+        assert!(!is_global_unicast_ipv6(
+            "fe80::1".parse::<Ipv6Addr>().unwrap().octets()
+        ));
+        assert!(!is_global_unicast_ipv6(Ipv6Addr::LOCALHOST.octets()));
+        assert!(!is_global_unicast_ipv6(Ipv6Addr::UNSPECIFIED.octets()));
+        assert!(!is_global_unicast_ipv6(
+            "ff02::1".parse::<Ipv6Addr>().unwrap().octets()
+        ));
+
+        // Real global unicast IPv6 (`2000::/3`)
+        assert!(is_global_unicast_ipv6(
+            "2001:4860:4860::8888".parse::<Ipv6Addr>().unwrap().octets()
+        ));
+        assert!(is_global_unicast_ipv6(
+            "2408:8207:1234::1".parse::<Ipv6Addr>().unwrap().octets()
+        ));
+        assert!(is_global_unicast_ipv6(
+            "2606:4700:4700::1111".parse::<Ipv6Addr>().unwrap().octets()
+        ));
+    }
+
+    #[test]
+    fn unicast_if_wfp_probe_and_ipv6_detection_run_safely() {
+        let _ = has_operational_ipv6();
+        let _ = probe_unicast_if_wfp_conflict();
+    }
 }

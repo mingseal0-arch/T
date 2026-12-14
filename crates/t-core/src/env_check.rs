@@ -461,6 +461,11 @@ fn windows_checks(report: &mut EnvironmentCheckReport) {
             );
         }
     }
+
+    // E. Probe whether a third-party WFP loopback redirector breaks IP_UNICAST_IF (WSAEADDRNOTAVAIL)
+    if let Some(wfp_warn) = crate::win_net::probe_unicast_if_wfp_conflict() {
+        report.warnings.insert(0, wfp_warn);
+    }
 }
 
 #[cfg(test)]

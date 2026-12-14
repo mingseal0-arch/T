@@ -246,6 +246,7 @@ pub enum Message {
     ExportDiagnostics,
     DiagnosticsExported(Result<PathBuf, String>),
     DnsLogsLoaded(Vec<String>),
+    WfpConflictChecked(u64, bool),
     HelperStateRefreshed(HelperServiceState, Option<String>),
     NetworkFingerprintChecked(u64),
     NetworkDnsChanged(Vec<String>),
@@ -1047,6 +1048,27 @@ impl TApp {
                     self.banner_msg = Some((
                         true,
                         format!("当前节点「{node_name}」连通性探测失败，请检查节点是否有效或切换其他节点"),
+                    ));
+                    let paths = self.paths.clone();
+                    self.perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                t_core::engine::detect_unicast_if_conflict_in_log(&paths)
+                                    || t_core::win_net::probe_unicast_if_wfp_conflict().is_some()
+                            })
+                            .await
+                            .unwrap_or(false)
+                        },
+                        move |conflict| Message::WfpConflictChecked(gen_id, conflict),
+                    );
+                }
+            }
+            Message::WfpConflictChecked(gen_id, conflict) => {
+                if conflict && gen_id == self.connect_gen && self.is_connected() {
+                    self.banner_msg = Some((
+                        true,
+                        "检测到第三方 VPN/WFP 代理（如 AdGuard VPN 等）劫持了内核出站连接（错误 10049），导致所有节点和直连均无法连通。请暂停/退出该软件，或将 sing-box.exe 加入其排除列表后重连。"
+                            .to_string(),
                     ));
                 }
             }

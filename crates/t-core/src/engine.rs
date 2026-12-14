@@ -2014,6 +2014,32 @@ fn collect_subscription_domains(paths: &AppPaths) -> Vec<String> {
     domains
 }
 
+fn log_text_has_unicast_if_conflict(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("the requested address is not valid in its context")
+        || low.contains("wsaeaddrnotavail")
+}
+
+/// Returns `true` if the active `sing-box` runtime log shows Windows `WSAEADDRNOTAVAIL` (10049)
+/// on outbound dials, which happens when a third-party WFP loopback redirector (e.g. AdGuard VPN)
+/// collides with `sing-box`'s `auto_detect_interface` (`IP_UNICAST_IF`).
+pub fn detect_unicast_if_conflict_in_log(paths: &AppPaths) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let log_path = resolve_active_log_path(paths);
+    let Ok(mut f) = fs::File::open(&log_path) else {
+        return false;
+    };
+    let start = f.metadata().map_or(0, |m| m.len().saturating_sub(16384));
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut buf = Vec::new();
+    if f.take(16384).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    log_text_has_unicast_if_conflict(&String::from_utf8_lossy(&buf))
+}
+
 /// Reads recent sanitized kernel warning/error/diagnostic log lines from the active runtime log file.
 pub fn read_recent_dns_logs(paths: &AppPaths) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
@@ -2544,5 +2570,14 @@ mod tests {
         );
         let summary = summarize_mihomo_log_text(sample);
         assert_eq!(summary, "[warning] MMDB invalid, remove and download");
+    }
+
+    #[test]
+    fn detects_wfp_unicast_if_conflict_in_singbox_log_text() {
+        let conflict = "+0800 2026-12-14 16:10:57 ERROR [1810440102 41ms] connection: open connection to 2.21.64.145:80 using outbound/direct[direct]: dial tcp 2.21.64.145:80: connectex: The requested address is not valid in its context.";
+        assert!(log_text_has_unicast_if_conflict(conflict));
+        assert!(log_text_has_unicast_if_conflict("dial tcp failed: WSAEADDRNOTAVAIL"));
+        assert!(!log_text_has_unicast_if_conflict("INFO[0000] sing-box started (0.10s)"));
+        assert!(!log_text_has_unicast_if_conflict("dial tcp 1.2.3.4:443: i/o timeout"));
     }
 }

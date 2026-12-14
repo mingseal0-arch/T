@@ -661,10 +661,10 @@ pub fn normalize_dns_entry(raw: &str) -> Result<String, String> {
     if let Some((scheme, rest)) = addr_part.split_once("://") {
         let allowed = matches!(
             scheme.to_ascii_lowercase().as_str(),
-            "https" | "http" | "tls" | "quic" | "tcp" | "udp"
+            "https" | "http" | "h3" | "tls" | "quic" | "tcp" | "udp"
         );
         if !allowed || rest.is_empty() {
-            return Err("不支持的 DNS 协议（支持 IP、https://、tls://、quic://、tcp://、udp://）".to_string());
+            return Err("不支持的 DNS 协议（支持 IP、https://、h3://、tls://、quic://、tcp://、udp://）".to_string());
         }
         return Ok(s.to_string());
     }
@@ -1017,6 +1017,11 @@ sub-rules:
             "https://dns.alidns.com/dns-query"
         );
         assert_eq!(normalize_dns_entry("tls://1.1.1.1").unwrap(), "tls://1.1.1.1");
+        assert_eq!(normalize_dns_entry("quic://dns.alidns.com").unwrap(), "quic://dns.alidns.com");
+        assert_eq!(
+            normalize_dns_entry("h3://dns.alidns.com/dns-query").unwrap(),
+            "h3://dns.alidns.com/dns-query"
+        );
         assert!(normalize_dns_entry("not a dns").is_err());
         assert!(normalize_dns_entry("ftp://1.1.1.1").is_err());
     }

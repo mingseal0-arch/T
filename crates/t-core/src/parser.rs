@@ -25,10 +25,13 @@ pub struct RuntimeConfigOptions {
     /// bundled rules when `tun_enable == true`. Target `PROXY` is rewritten to `primary_group`.
     pub global_rules_yaml: Option<String>,
     /// Direct DNS servers (`direct-nameserver` / `proxy-server-nameserver` / CN & direct-rule policy).
-    /// When empty, defaults to `system`.
+    /// When empty, defaults to local physical-NIC DNS (or `223.5.5.5` fallback).
     pub direct_dns: Vec<String>,
     /// Proxy DNS servers (`nameserver`).
     pub proxy_dns: Vec<String>,
+    /// Detected local physical-NIC DHCP DNS IP(s) used for direct UDP resolution and DoH/DoQ bootstrap,
+    /// avoiding Windows `sing-box` `type: "dhcp"` `DHCPINFORM` broadcast stalls.
+    pub local_dns_servers: Vec<String>,
     /// User-configured direct-connect domains, IPs, or CIDRs prepended to `rules`.
     pub direct_rules: Vec<String>,
     /// User-configured proxy-forced domains, IPs, or CIDRs prepended to `rules`.

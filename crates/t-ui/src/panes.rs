@@ -2091,13 +2091,18 @@ pub fn settings_modal(s: Style) -> AnyElement {
                             return None;
                         }
                         let mut row = s.row(5.).flex_wrap();
-                        for item in items {
+                        for (idx, item) in items.into_iter().enumerate() {
                             let rm = item.clone();
+                            let (display, border, fg) = if idx == 0 {
+                                (format!("主用 · {item}"), p.accent, p.accent)
+                            } else {
+                                (item, p.border, p.text_secondary)
+                            };
                             row = row.child(removable_chip(
                                 s,
-                                item,
-                                p.border,
-                                p.text_secondary,
+                                display,
+                                border,
+                                fg,
                                 Message::RemoveDnsEntry(dns_kind, rm),
                             ));
                         }

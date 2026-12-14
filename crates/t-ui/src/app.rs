@@ -2058,24 +2058,26 @@ impl TApp {
                             DnsKind::Direct => (&mut self.settings.direct_dns, "直连 DNS"),
                             DnsKind::Proxy => (&mut self.settings.proxy_dns, "代理 DNS"),
                         };
-                        let already = list.contains(&entry);
-                        if !already {
-                            list.push(entry);
+                        let already_primary = list.first().is_some_and(|x| x == &entry);
+                        if !already_primary {
+                            // Promote newly added (or re-entered) DNS to index 0 so it immediately takes effect.
+                            list.retain(|x| x != &entry);
+                            list.insert(0, entry);
                             self.save_settings_quiet();
                         }
                         match kind {
                             DnsKind::Direct => self.direct_dns_draft.clear(),
                             DnsKind::Proxy => self.proxy_dns_draft.clear(),
                         }
-                        if already {
-                            self.banner_msg = Some((false, format!("该{label}已存在")));
+                        if already_primary {
+                            self.banner_msg = Some((false, format!("该{label}已是当前主用 DNS")));
                         } else {
                             self.banner_msg = Some((
                                 false,
                                 if self.is_connected() && self.settings.override_dns {
-                                    format!("已添加{label}，正在重新应用…")
+                                    format!("已设为当前{label}，正在重新应用…")
                                 } else {
-                                    format!("已添加{label}")
+                                    format!("已设为当前{label}")
                                 },
                             ));
                             if self.is_connected() && self.settings.override_dns {

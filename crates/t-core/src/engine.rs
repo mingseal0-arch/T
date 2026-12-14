@@ -392,6 +392,7 @@ impl ProxyEngine {
             } else {
                 settings.custom_dns.clone()
             },
+            local_dns_servers: crate::win_net::detect_local_dhcp_dns(),
             direct_rules: merge_process_and_net_rules(&settings.process_direct_rules, &settings.direct_rules),
             proxy_rules: merge_process_and_net_rules(&settings.process_proxy_rules, &settings.proxy_rules),
             anti_webrtc: settings.anti_webrtc,
@@ -972,6 +973,7 @@ impl ProxyEngine {
             global_rules_yaml: None,
             direct_dns: settings.direct_dns.clone(),
             proxy_dns: settings.proxy_dns.clone(),
+            local_dns_servers: crate::win_net::detect_local_dhcp_dns(),
             ..Default::default()
         };
         let built = crate::singbox::build_singbox_runtime_config(raw_profile_yaml, &probe_opts)?;

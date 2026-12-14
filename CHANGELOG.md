@@ -1,3 +1,22 @@
+# T v0.3.4
+
+Windows x64 轻量级纯 TUN 网络代理客户端（修复 Windows DHCP 卡顿及 QUIC / DoH / H3 自定义 DNS 生效问题）。
+
+## v0.3.4 核心更新
+
+- **彻底消除 Windows `type: "dhcp"` 延迟与卡顿**：
+  - 连接与测速时通过 Windows `GetAdaptersAddresses` 直接读取主用物理网卡真实 DNS IP（未检测到时回退 `223.5.5.5`），改用直连 IP UDP 传输替代 `sing-box 1.12` 的 `type: "dhcp"`（避免 UDP/68 `DHCPINFORM` 广播超时与双 `dhcp` 实例冲突）；
+  - 将 `Fake-IP` 模式下的 `HTTPS`/`SVCB` 0ms 拦截规则后移至 `geosite-cn` 与直连规则之后，保持国内站点完整 HTTP/3 支持。
+- **全面修复 QUIC（DoQ）/ DoH / H3 自定义 DNS**：
+  - 域名型直连 DoH/DoQ/H3 通过直连 IP UDP `dns-local` 快速引导，消除 `dhcp` 引导失败；
+  - 域名型代理 DoH/DoQ/H3 自动通过经 `PROXY` 隧道的 `dns-proxy-bootstrap`（`tcp://1.1.1.1`）解析自身域名，彻底避免国内本地 DNS 污染导致握手失败；
+  - 新增 `h3://`（HTTP/3 DoH）协议支持，保留 DoH URL 查询参数，并新增真实 `sing-box.exe check` 校验覆盖 `quic://` / `https://` / `h3://` 配置。
+- **DNS 管理交互优化**：
+  - 新添加或重新输入的 DNS 自动置顶为主用项（索引 0）并高亮显示 `主用 · ...`，立即生效；
+  - `Fake-IP` 模式下配置自定义代理 DNS 时，占位符明确提示 `Fake-IP 优先 / 备用: <地址>`。
+
+---
+
 # T v0.3.3
 
 Windows x64 轻量级纯 TUN 网络代理客户端（防 DNS 泄露低延迟优化 + 实时显示当前生效 DNS）。

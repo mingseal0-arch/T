@@ -2854,7 +2854,7 @@ dns: {enable: true, listen: 0.0.0.0:5053, nameserver: [127.0.0.1]}
         );
         assert_eq!(parsed["tcp-concurrent"].as_bool(), Some(false));
         assert_eq!(parsed["sniffer"]["enable"].as_bool(), Some(true));
-        assert_eq!(parsed["tun"]["stack"].as_str(), Some("system"));
+        assert_eq!(parsed["tun"]["stack"].as_str(), Some("gvisor"));
         assert_eq!(parsed["tun"]["mtu"].as_u64(), Some(1500));
         let excludes: Vec<&str> = parsed["tun"]["route-exclude-address"]
             .as_sequence()

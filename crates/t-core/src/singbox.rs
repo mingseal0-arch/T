@@ -118,15 +118,13 @@ pub fn build_singbox_runtime_config(
         }));
     }
 
-    let custom_direct = opts
-        .override_dns
-        .then(|| opts.direct_dns.first().map(String::as_str))
-        .flatten();
-    let custom_proxy = opts
-        .override_dns
-        .then(|| opts.proxy_dns.first().map(String::as_str))
-        .flatten()
-        .or_else(|| opts.anti_dns_leak.then_some("tcp://1.1.1.1"));
+    let (custom_direct, custom_proxy, _) = effective_custom_dns(
+        opts.override_dns,
+        &opts.direct_dns,
+        &opts.proxy_dns,
+        opts.anti_dns_leak,
+        opts.dns_strategy,
+    );
 
     let (direct_dns_server, direct_needs_bootstrap) = build_singbox_dns_server(
         "dns-direct",
@@ -164,6 +162,15 @@ pub fn build_singbox_runtime_config(
     if !opts.ipv6 {
         dns_rules.push(json!({
             "query_type": ["AAAA"],
+            "action": "predefined",
+            "rcode": "NOERROR"
+        }));
+    }
+    if opts.dns_strategy == DnsStrategy::FakeIp {
+        // Answer browser HTTPS (type 65) and SVCB (type 64) probes locally in 0ms so they
+        // never leak ECH/HTTP3 metadata or stall waiting on upstream dns-proxy round-trips.
+        dns_rules.push(json!({
+            "query_type": ["HTTPS", "SVCB"],
             "action": "predefined",
             "rcode": "NOERROR"
         }));
@@ -542,6 +549,85 @@ fn split_host_and_port(raw: &str) -> (String, Option<u16>) {
         }
     }
     (cleaned.to_string(), None)
+}
+
+fn is_dhcp_dns_token(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("system")
+        || trimmed.eq_ignore_ascii_case("local")
+        || trimmed.to_ascii_lowercase().starts_with("dhcp://")
+}
+
+/// Single source of truth for the direct/proxy DNS servers that `build_singbox_runtime_config`
+/// activates. Returns `(custom_direct, custom_proxy, proxy_from_anti_dns_leak)`.
+///
+/// Under `FakeIp`, overseas `A`/`AAAA` queries are answered locally in 0ms by `dns-fakeip` and
+/// `HTTPS`/`SVCB` queries are answered locally with `NOERROR`, so `anti_dns_leak` does not force
+/// slow TCP-over-proxy DNS unless the user is in `RedirHost` mode (or explicitly overrides DNS).
+fn effective_custom_dns<'a>(
+    override_dns: bool,
+    direct_dns: &'a [String],
+    proxy_dns: &'a [String],
+    anti_dns_leak: bool,
+    dns_strategy: DnsStrategy,
+) -> (Option<&'a str>, Option<&'a str>, bool) {
+    let custom_direct = override_dns
+        .then(|| direct_dns.first().map(String::as_str))
+        .flatten()
+        .filter(|s| !is_dhcp_dns_token(s));
+    let user_proxy = override_dns
+        .then(|| proxy_dns.first().map(String::as_str))
+        .flatten()
+        .filter(|s| !is_dhcp_dns_token(s));
+    match user_proxy {
+        Some(p) => (custom_direct, Some(p), false),
+        None if anti_dns_leak && dns_strategy == DnsStrategy::RedirHost => {
+            (custom_direct, Some("tcp://1.1.1.1"), true)
+        }
+        None => (custom_direct, None, false),
+    }
+}
+
+/// Formats human-readable `(direct_dns_label, proxy_dns_label)` placeholders showing the exact
+/// DNS server currently in use by `sing-box` for the given settings and detected local DHCP DNS.
+pub fn effective_dns_labels(
+    settings: &crate::config::AppSettings,
+    local_dhcp_dns: &[String],
+) -> (String, String) {
+    let (custom_direct, custom_proxy, proxy_from_leak) = effective_custom_dns(
+        settings.override_dns,
+        &settings.direct_dns,
+        &settings.proxy_dns,
+        settings.anti_dns_leak,
+        settings.dns_strategy,
+    );
+    let dhcp_ip = local_dhcp_dns
+        .first()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let direct_label = match custom_direct {
+        Some(s) => format!("当前: {}", s.trim()),
+        None => match dhcp_ip {
+            Some(ip) => format!("当前: DHCP ({ip})"),
+            None => "当前: 系统 DHCP".to_string(),
+        },
+    };
+
+    let proxy_label = match custom_proxy {
+        Some(s) if proxy_from_leak => format!("当前: {} (防泄露)", s.trim()),
+        Some(s) => format!("当前: {}", s.trim()),
+        None => match (settings.dns_strategy, dhcp_ip) {
+            (DnsStrategy::FakeIp, Some(ip)) => format!("当前: Fake-IP + {ip}"),
+            (DnsStrategy::FakeIp, None) => "当前: Fake-IP + 系统 DHCP".to_string(),
+            (DnsStrategy::RedirHost, Some(ip)) => format!("当前: DHCP ({ip})"),
+            (DnsStrategy::RedirHost, None) => "当前: 系统 DHCP".to_string(),
+        },
+    };
+
+    (direct_label, proxy_label)
 }
 
 /// Returns `(dns_server_json, used_domain_resolver)` so callers know whether `domain_resolver` is referenced.
@@ -1635,19 +1721,41 @@ proxies:
             .expect("ip_is_private rule present");
         assert!(user_pos < priv_pos);
 
-        // 2. anti_dns_leak=true with no custom proxy_dns routes dns-proxy via proxy tunnel
-        let opts_leak = RuntimeConfigOptions {
+        // 2a. anti_dns_leak=true under Fake-IP keeps fast local dhcp (Fake-IP + HTTPS/SVCB NOERROR prevents leaks at 0ms)
+        let opts_leak_fakeip = RuntimeConfigOptions {
             controller_addr: "127.0.0.1:19092".into(),
             controller_secret: "sec".into(),
             tun_enable: true,
+            dns_strategy: DnsStrategy::FakeIp,
             anti_dns_leak: true,
             anti_webrtc: true,
             ..Default::default()
         };
-        let res_leak = build_singbox_runtime_config(yaml, &opts_leak).unwrap();
-        let parsed_leak: JsonValue = serde_json::from_str(&res_leak.json).unwrap();
-        assert_eq!(parsed_leak["dns"]["servers"][0]["type"].as_str(), Some("tcp"));
-        assert_eq!(parsed_leak["dns"]["servers"][0]["detour"].as_str(), Some("PROXY"));
+        let res_leak_fakeip = build_singbox_runtime_config(yaml, &opts_leak_fakeip).unwrap();
+        let parsed_leak_fakeip: JsonValue = serde_json::from_str(&res_leak_fakeip.json).unwrap();
+        assert_eq!(parsed_leak_fakeip["dns"]["servers"][0]["type"].as_str(), Some("dhcp"));
+        let dns_rules_fakeip = parsed_leak_fakeip["dns"]["rules"].as_array().unwrap();
+        assert!(dns_rules_fakeip.iter().any(|r| {
+            r.get("action").and_then(|v| v.as_str()) == Some("predefined")
+                && r.get("query_type")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| a.iter().any(|q| q == "HTTPS") && a.iter().any(|q| q == "SVCB"))
+        }));
+
+        // 2b. anti_dns_leak=true under RedirHost with no custom proxy_dns routes dns-proxy via proxy tunnel
+        let opts_leak_redir = RuntimeConfigOptions {
+            controller_addr: "127.0.0.1:19092".into(),
+            controller_secret: "sec".into(),
+            tun_enable: true,
+            dns_strategy: DnsStrategy::RedirHost,
+            anti_dns_leak: true,
+            anti_webrtc: true,
+            ..Default::default()
+        };
+        let res_leak_redir = build_singbox_runtime_config(yaml, &opts_leak_redir).unwrap();
+        let parsed_leak_redir: JsonValue = serde_json::from_str(&res_leak_redir.json).unwrap();
+        assert_eq!(parsed_leak_redir["dns"]["servers"][0]["type"].as_str(), Some("tcp"));
+        assert_eq!(parsed_leak_redir["dns"]["servers"][0]["detour"].as_str(), Some("PROXY"));
 
         // 3. override_dns=true applies custom direct_dns and proxy_dns
         let opts_on = RuntimeConfigOptions {
@@ -1666,6 +1774,68 @@ proxies:
         assert_eq!(parsed_on["dns"]["servers"][0]["detour"].as_str(), Some("PROXY"));
         assert_eq!(parsed_on["dns"]["servers"][1]["type"].as_str(), Some("udp"));
         assert_eq!(parsed_on["dns"]["servers"][1]["server"].as_str(), Some("223.5.5.5"));
+    }
+
+    #[test]
+    fn effective_dns_labels_reflect_active_runtime_dns() {
+        let mut s = crate::config::AppSettings::default();
+        let dhcp = vec!["192.168.1.1".to_string()];
+
+        // Default Fake-IP with detected local DHCP DNS
+        assert_eq!(
+            effective_dns_labels(&s, &dhcp),
+            (
+                "当前: DHCP (192.168.1.1)".to_string(),
+                "当前: Fake-IP + 192.168.1.1".to_string()
+            )
+        );
+        // Without detected DHCP IP
+        assert_eq!(
+            effective_dns_labels(&s, &[]),
+            (
+                "当前: 系统 DHCP".to_string(),
+                "当前: Fake-IP + 系统 DHCP".to_string()
+            )
+        );
+        // Fake-IP + anti-DNS-leak keeps local DHCP (Fake-IP + HTTPS/SVCB NOERROR prevents leaks at 0ms)
+        s.anti_dns_leak = true;
+        assert_eq!(
+            effective_dns_labels(&s, &dhcp),
+            (
+                "当前: DHCP (192.168.1.1)".to_string(),
+                "当前: Fake-IP + 192.168.1.1".to_string()
+            )
+        );
+        // RedirHost without anti-DNS-leak
+        s.anti_dns_leak = false;
+        s.dns_strategy = DnsStrategy::RedirHost;
+        assert_eq!(
+            effective_dns_labels(&s, &dhcp),
+            (
+                "当前: DHCP (192.168.1.1)".to_string(),
+                "当前: DHCP (192.168.1.1)".to_string()
+            )
+        );
+        // RedirHost + anti-DNS-leak with no custom proxy DNS routes via proxy tcp://1.1.1.1
+        s.anti_dns_leak = true;
+        assert_eq!(
+            effective_dns_labels(&s, &dhcp),
+            (
+                "当前: DHCP (192.168.1.1)".to_string(),
+                "当前: tcp://1.1.1.1 (防泄露)".to_string()
+            )
+        );
+        // Custom DNS active when override_dns=true
+        s.override_dns = true;
+        s.direct_dns = vec!["223.5.5.5".to_string()];
+        s.proxy_dns = vec!["tls://8.8.8.8".to_string()];
+        assert_eq!(
+            effective_dns_labels(&s, &dhcp),
+            (
+                "当前: 223.5.5.5".to_string(),
+                "当前: tls://8.8.8.8".to_string()
+            )
+        );
     }
 
     #[test]

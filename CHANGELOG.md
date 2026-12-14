@@ -1,3 +1,19 @@
+# T v0.3.3
+
+Windows x64 轻量级纯 TUN 网络代理客户端（防 DNS 泄露低延迟优化 + 实时显示当前生效 DNS）。
+
+## v0.3.3 核心更新
+
+- **防 DNS 泄露低延迟优化（方案 B）**：
+  - `Fake-IP` 模式下新增 `query_type: ["HTTPS", "SVCB"]` 本地 0ms `predefined NOERROR` 拦截，既杜绝浏览器 ECH / HTTP3 DNS 记录泄露，又消除穿透上游 `dns-proxy` 带来的额外连接延迟；
+  - `Fake-IP` 模式下开启「防 DNS 泄露」不再强制将 `dns-proxy` 改写为慢速 `tcp://1.1.1.1`（`A`/`AAAA` 已由本地 `dns-fakeip` 0ms 接管，同时保留 DoT 853 拦截、DoH QUIC 443 拦截及公网 DoH 域名/IP 走代理），解决开启防 DNS 泄露后节点延迟变高的问题；
+  - `RedirHost` 模式下开启「防 DNS 泄露」且未自定义代理 DNS 时，仍自动走 `tcp://1.1.1.1` 经代理隧道解析，兼顾防泄露与纯 TCP 节点兼容性。
+- **管理 DNS 弹窗直观展示当前生效 DNS**：
+  - 新增 Windows 物理网卡 DHCP DNS 探测（`GetAdaptersAddresses`，自动过滤虚拟/TUN 网卡）；
+  - 将「管理直连 / 代理 DNS」输入框占位符从静态示例调整为实时显示当前实际生效的直连与代理 DNS（如 `当前: DHCP (192.168.1.1)`、`当前: Fake-IP + 192.168.1.1`、`当前: tcp://1.1.1.1 (防泄露)` 或已生效的自定义 DNS），随设置开关与条目增删自动更新。
+
+---
+
 # T v0.3.2
 
 Windows x64 轻量级纯 TUN 网络代理客户端（System 协议栈 + DHCP 本地 DNS + 全面核验修复与安全加固版）。

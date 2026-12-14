@@ -539,6 +539,165 @@ pub fn has_operational_physical_nic() -> bool {
     true
 }
 
+/// Returns the active DNS server IP(s) configured on the primary operational physical
+/// Ethernet/Wi-Fi adapter (IPv4 preferred), so the DNS management UI can display the
+/// real local DHCP DNS address instead of generic placeholder examples.
+#[cfg(windows)]
+pub fn detect_local_dhcp_dns() -> Vec<String> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
+        GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+    };
+
+    unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        unsafe {
+            let mut len = 0usize;
+            while len < 512 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+        }
+    }
+
+    let flags = GAA_FLAG_SKIP_UNICAST
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_INCLUDE_GATEWAYS;
+
+    unsafe {
+        let mut buf_len: u32 = 0;
+        let rc = GetAdaptersAddresses(
+            AF_UNSPEC as u32,
+            flags,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            &mut buf_len,
+        );
+        if rc != ERROR_BUFFER_OVERFLOW || buf_len == 0 || buf_len > 16 * 1024 * 1024 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u64; (buf_len as usize).div_ceil(8)];
+        let rc = GetAdaptersAddresses(
+            AF_UNSPEC as u32,
+            flags,
+            std::ptr::null(),
+            buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+            &mut buf_len,
+        );
+        if rc != ERROR_SUCCESS {
+            return Vec::new();
+        }
+
+        let mut candidates: Vec<(bool, u32, Vec<String>, Vec<String>)> = Vec::new();
+        let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !ptr.is_null() {
+            let adapter = &*ptr;
+            ptr = adapter.Next;
+
+            if adapter.OperStatus != IfOperStatusUp {
+                continue;
+            }
+            // Ethernet (6) or Wi-Fi (71)
+            if adapter.IfType != 6 && adapter.IfType != 71 {
+                continue;
+            }
+            let friendly = wide_ptr_to_string(adapter.FriendlyName);
+            let desc = wide_ptr_to_string(adapter.Description);
+            let lower = format!("{friendly} {desc}").to_ascii_lowercase();
+            if friendly.eq_ignore_ascii_case("T")
+                || friendly.eq_ignore_ascii_case("Orbsi")
+                || lower.contains("wintun")
+                || lower.contains("wireguard")
+                || lower.contains("tailscale")
+                || lower.contains("zerotier")
+                || lower.contains("tap-windows")
+                || lower.contains("openvpn")
+                || lower.contains("hyper-v")
+                || lower.contains("vmware")
+                || lower.contains("virtualbox")
+                || lower.contains("loopback")
+            {
+                continue;
+            }
+
+            let mut v4s = Vec::new();
+            let mut v6s = Vec::new();
+            let mut dns_ptr = adapter.FirstDnsServerAddress;
+            while !dns_ptr.is_null() {
+                let dns = &*dns_ptr;
+                dns_ptr = dns.Next;
+                let sa = dns.Address.lpSockaddr;
+                let sa_len = dns.Address.iSockaddrLength;
+                if sa.is_null() || sa_len <= 0 {
+                    continue;
+                }
+                let family = (*sa).sa_family;
+                if family == AF_INET && (sa_len as usize) >= std::mem::size_of::<SOCKADDR_IN>() {
+                    let sin = &*(sa as *const SOCKADDR_IN);
+                    let b = sin.sin_addr.S_un.S_un_b;
+                    let ip = Ipv4Addr::new(b.s_b1, b.s_b2, b.s_b3, b.s_b4);
+                    if !ip.is_unspecified()
+                        && !ip.is_loopback()
+                        && !(b.s_b1 == 172 && b.s_b2 == 19 && b.s_b3 == 0)
+                    {
+                        let s = ip.to_string();
+                        if !v4s.contains(&s) {
+                            v4s.push(s);
+                        }
+                    }
+                } else if family == AF_INET6
+                    && (sa_len as usize) >= std::mem::size_of::<SOCKADDR_IN6>()
+                {
+                    let sin6 = &*(sa as *const SOCKADDR_IN6);
+                    let ip6 = Ipv6Addr::from(sin6.sin6_addr.u.Byte);
+                    let seg0 = ip6.segments()[0];
+                    // Skip unspecified, loopback, legacy Windows fec0:: DNS placeholders, and our TUN ULA.
+                    if !ip6.is_unspecified()
+                        && !ip6.is_loopback()
+                        && seg0 != 0xfec0
+                        && seg0 != 0xfdfe
+                    {
+                        let s = ip6.to_string();
+                        if !v6s.contains(&s) {
+                            v6s.push(s);
+                        }
+                    }
+                }
+            }
+
+            if !v4s.is_empty() || !v6s.is_empty() {
+                let has_gateway = !adapter.FirstGatewayAddress.is_null();
+                candidates.push((!has_gateway, adapter.Ipv4Metric, v4s, v6s));
+            }
+        }
+
+        candidates.sort_by_key(|(no_gw, metric, _, _)| (*no_gw, *metric));
+        let mut out = Vec::new();
+        for (_, _, v4s, v6s) in candidates {
+            for ip in v4s.into_iter().chain(v6s) {
+                if !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detect_local_dhcp_dns() -> Vec<String> {
+    Vec::new()
+}
+
 /// Enables or disables the Windows Firewall Kill Switch rule (`T-KillSwitch-Block`)
 /// blocking non-LAN outbound traffic when the TUN tunnel drops unexpectedly.
 /// Requires administrator privileges (or returns a descriptive error if not elevated).

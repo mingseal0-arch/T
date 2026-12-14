@@ -147,11 +147,21 @@ impl Style {
         change: fn(String) -> Message,
         submit: Option<Message>,
     ) -> AnyElement {
+        self.field_placeholder(label, label, value, change, submit)
+    }
+    pub fn field_placeholder(
+        self,
+        label: &'static str,
+        placeholder: impl IntoReactive<String>,
+        value: Memo<String>,
+        change: fn(String) -> Message,
+        submit: Option<Message>,
+    ) -> AnyElement {
         let ui = Ui::get();
         let sender = ui.clone();
         let mut f = input()
             .label(label)
-            .placeholder(label)
+            .placeholder(placeholder)
             .value(move || value.get())
             .on_change(move |v: &str| sender.send(change(v.into())))
             .font_family(UI_FONT)

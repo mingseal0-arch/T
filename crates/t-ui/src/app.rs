@@ -409,6 +409,7 @@ pub struct TApp {
     pub(super) rule_test_result: Option<String>,
     pub(super) direct_dns_draft: String,
     pub(super) proxy_dns_draft: String,
+    pub(super) system_dhcp_dns: Vec<String>,
     pub(super) node_query: String,
     pub(super) connections: Vec<t_core::engine::ActiveConnection>,
     pub(super) conn_query: String,
@@ -513,6 +514,7 @@ impl TApp {
             rule_test_result: None,
             direct_dns_draft: String::new(),
             proxy_dns_draft: String::new(),
+            system_dhcp_dns: t_core::win_net::detect_local_dhcp_dns(),
             node_query: String::new(),
             connections: Vec::new(),
             conn_query: String::new(),
@@ -1900,6 +1902,8 @@ impl TApp {
                 self.settings_modal = Some(modal);
                 if modal == SettingsModal::Process {
                     self.update(Message::RefreshLocalProcesses);
+                } else if modal == SettingsModal::Dns {
+                    self.system_dhcp_dns = t_core::win_net::detect_local_dhcp_dns();
                 }
             }
             Message::CloseSettingsModal => {

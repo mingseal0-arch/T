@@ -1955,6 +1955,12 @@ pub fn settings_modal(s: Style) -> AnyElement {
     let direct_dns = ui.observe(|a| a.settings.direct_dns.clone());
     let proxy_dns_draft = ui.observe(|a| a.proxy_dns_draft.clone());
     let proxy_dns = ui.observe(|a| a.settings.proxy_dns.clone());
+    let direct_dns_placeholder = ui.observe(|a| {
+        t_core::singbox::effective_dns_labels(&a.settings, &a.system_dhcp_dns).0
+    });
+    let proxy_dns_placeholder = ui.observe(|a| {
+        t_core::singbox::effective_dns_labels(&a.settings, &a.system_dhcp_dns).1
+    });
     let proc_draft = ui.observe(|a| a.process_rule_draft.clone());
     let proc_direct_rules = ui.observe(|a| a.settings.process_direct_rules.clone());
     let proc_proxy_rules = ui.observe(|a| a.settings.process_proxy_rules.clone());
@@ -2073,7 +2079,8 @@ pub fn settings_modal(s: Style) -> AnyElement {
             }
             SettingsModal::Dns => {
                 let dns_group = |label: &'static str,
-                                 placeholder: &'static str,
+                                 field_label: &'static str,
+                                 placeholder: Memo<String>,
                                  dns_kind: DnsKind,
                                  draft: Memo<String>,
                                  list: Memo<Vec<String>>,
@@ -2101,7 +2108,8 @@ pub fn settings_modal(s: Style) -> AnyElement {
                         .child(s.text(label, 12., p.text_primary, true))
                         .child(
                             s.row(6.)
-                                .child(s.field(
+                                .child(s.field_placeholder(
+                                    field_label,
                                     placeholder,
                                     draft,
                                     on_change,
@@ -2123,7 +2131,8 @@ pub fn settings_modal(s: Style) -> AnyElement {
                     .gap(s.p(10.))
                     .child(dns_group(
                         "直连 DNS（国内与直连地址）",
-                        "如 223.5.5.5 或 https://223.5.5.5/dns-query…",
+                        "直连 DNS",
+                        direct_dns_placeholder,
                         DnsKind::Direct,
                         direct_dns_draft,
                         direct_dns,
@@ -2131,7 +2140,8 @@ pub fn settings_modal(s: Style) -> AnyElement {
                     ))
                     .child(dns_group(
                         "代理 DNS（海外与代理地址）",
-                        "如 https://dns.google/dns-query 或 tls://8.8.8.8…",
+                        "代理 DNS",
+                        proxy_dns_placeholder,
                         DnsKind::Proxy,
                         proxy_dns_draft,
                         proxy_dns,

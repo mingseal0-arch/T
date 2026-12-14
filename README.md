@@ -10,7 +10,7 @@
 ## 核心特性
 
 - **便携包与标准安装器双形态**：提供 `T-Windows-x64.zip` 便携包（内置 `data/` 目录自动启用便携模式）与 `T-0.3.1-x64-setup.exe` 安装包（内含 `T.exe`、`T-helper.exe` 与最新稳定版 `core/sing-box.exe`）。
-- **纯 `sing-box` 内核与高速 TUN 栈**：Windows 默认采用 **`Mixed`** 混合协议栈（TCP 走系统内核栈跑满千兆带宽，UDP 走 gVisor 保兼容），同时支持切换 **`gVisor`**（9000 MTU + 2m UDP 回收平衡吞吐与内存，避开杀软 `NETIO` 冲突）与 **`System`**；支持按需开启本地混合代理端口（`127.0.0.1:7897`）。
+- **纯 `sing-box` 内核与高速 TUN 栈**：Windows 默认采用 **`System`** 系统协议栈（支持 `System` / `Mixed` / `gVisor` 切换，统一 1500 标准 MTU 兼顾千兆吞吐与驱动兼容）；直连 DNS 默认使用 `dhcp`（物理网卡真实系统 DNS，零回环且支持内网域名）；支持按需开启本地混合代理端口（`127.0.0.1:7897`）。
 - **低延迟与吞吐优化**：默认 **Fake-IP**（可选 RedirHost）实现零等待首包解析；启用 DNS 独立缓存（`independent_cache`）、路由规则自动合并、出站 `udp_fragment` 与可选 TCP Fast Open（TFO），放宽 Go GC 内存余量以消除高速下载抖动。
 - **隐私加密与 Win32 安全加固**：支持防 WebRTC / DNS / IPv6 泄露、原生 **Windows WFP 动态会话 Kill Switch**、**Named Pipe + SDDL DACL** 最小权限提权通信、**Windows DPAPI** 本地加密存储订阅凭据、CSPRNG 随机控制端密钥与网络切换自愈。
 - **传输层抗干扰与 `.srs` 分流**：支持 **sing-mux** 多路复用与 **TLS Fragment** 分片抗干扰；规则模式自动接入 `sing-box` 二进制 `.srs` 规则集（`geosite-cn` / `geoip-cn` / `ads`）、QUIC 逻辑阻断与进程级（`PROCESS-NAME`）分流。

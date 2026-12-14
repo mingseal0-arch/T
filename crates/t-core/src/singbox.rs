@@ -76,10 +76,7 @@ pub fn build_singbox_runtime_config(
     ];
     full_outbounds.extend(outbounds);
 
-    let tun_mtu = match opts.tun_stack {
-        crate::config::TunStackMode::GVisor => 9000,
-        _ => 1500,
-    };
+    let tun_mtu = 1500;
     let mut inbounds = if opts.tun_enable {
         vec![json!({
             "type": "tun",
@@ -95,40 +92,19 @@ pub fn build_singbox_runtime_config(
             "strict_route": opts.anti_ip_leak,
             "stack": opts.tun_stack.as_str(),
             "udp_timeout": "2m",
-            "route_exclude_address": if opts.dns_strategy == DnsStrategy::FakeIp {
-                json!([
-                    "0.0.0.0/8",
-                    "10.0.0.0/8",
-                    "100.64.0.0/10",
-                    "127.0.0.0/8",
-                    "169.254.0.0/16",
-                    "172.16.0.0/12",
-                    "192.168.0.0/16",
-                    "224.0.0.0/4",
-                    "240.0.0.0/4",
-                    "255.255.255.255/32",
-                    "::1/128",
-                    "fe80::/10",
-                    "ff00::/8"
-                ])
-            } else {
-                json!([
-                    "0.0.0.0/8",
-                    "10.0.0.0/8",
-                    "100.64.0.0/10",
-                    "127.0.0.0/8",
-                    "169.254.0.0/16",
-                    "172.16.0.0/12",
-                    "192.168.0.0/16",
-                    "224.0.0.0/4",
-                    "240.0.0.0/4",
-                    "255.255.255.255/32",
-                    "::1/128",
-                    "fc00::/7",
-                    "fe80::/10",
-                    "ff00::/8"
-                ])
-            }
+            // Only exclude loopback/link-local/multicast/broadcast so 172.19.0.1/30 (TUN + DNS)
+            // and router DNS (192.168.x.x / 10.x.x.x) are never bypassed; private LAN traffic is
+            // routed direct via `ip_is_private: true` in `route.rules`.
+            "route_exclude_address": [
+                "127.0.0.0/8",
+                "169.254.0.0/16",
+                "224.0.0.0/4",
+                "240.0.0.0/4",
+                "255.255.255.255/32",
+                "::1/128",
+                "fe80::/10",
+                "ff00::/8"
+            ]
         })]
     } else {
         vec![]
@@ -161,8 +137,7 @@ pub fn build_singbox_runtime_config(
     if direct_needs_bootstrap {
         dns_servers.push(json!({
             "tag": "dns-local",
-            "type": "udp",
-            "server": "223.5.5.5"
+            "type": "dhcp"
         }));
     }
     if opts.dns_strategy == DnsStrategy::FakeIp {
@@ -547,10 +522,9 @@ fn build_singbox_dns_server(
     let mut fallback_local = false;
     match trimmed {
         None if default_local => {
-            // Never use `type: "local"` (OS GetAddrInfoW) under Windows TUN `auto_route`,
-            // as OS DNS queries loop back into Wintun `hijack-dns` and cause 3x-10x latency spikes.
-            obj.insert("type".into(), JsonValue::String("udp".into()));
-            obj.insert("server".into(), JsonValue::String("223.5.5.5".into()));
+            // Use sing-box native `dhcp` DNS so direct queries go to the physical NIC's real
+            // system/router/corporate DNS without looping back through Windows Dnscache/Wintun.
+            obj.insert("type".into(), JsonValue::String("dhcp".into()));
             fallback_local = true;
         }
         None => {
@@ -633,8 +607,7 @@ fn build_singbox_dns_server(
             let authority = rest.split('/').next().unwrap_or(rest);
             let (host, port) = split_host_and_port(authority);
             if host.is_empty() {
-                obj.insert("type".into(), JsonValue::String("udp".into()));
-                obj.insert("server".into(), JsonValue::String("223.5.5.5".into()));
+                obj.insert("type".into(), JsonValue::String("dhcp".into()));
                 fallback_local = true;
             } else {
                 obj.insert("type".into(), JsonValue::String("udp".into()));
@@ -1520,7 +1493,7 @@ proxies:
         assert_eq!(res.nodes.len(), 2);
         let parsed: JsonValue = serde_json::from_str(&res.json).unwrap();
         assert_eq!(parsed["inbounds"][0]["stack"].as_str(), Some("gvisor"));
-        assert_eq!(parsed["inbounds"][0]["mtu"].as_u64(), Some(9000));
+        assert_eq!(parsed["inbounds"][0]["mtu"].as_u64(), Some(1500));
         assert_eq!(parsed["inbounds"][0]["address"][0].as_str(), Some("172.19.0.1/30"));
         assert!(parsed["inbounds"][0].get("sniff").is_none());
         assert_eq!(parsed["dns"]["servers"][2]["type"].as_str(), Some("fakeip"));
@@ -1592,17 +1565,17 @@ proxies:
 "#;
         let tmp_dir = std::env::temp_dir().join(format!("t-singbox-check-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
-        for (dns_strategy, use_global, ipv6) in [
-            (DnsStrategy::RedirHost, true, false),
-            (DnsStrategy::FakeIp, true, true),
-            (DnsStrategy::RedirHost, false, false),
+        for (dns_strategy, use_global, ipv6, tun_stack) in [
+            (DnsStrategy::RedirHost, true, false, crate::config::TunStackMode::GVisor),
+            (DnsStrategy::FakeIp, true, true, crate::config::TunStackMode::System),
+            (DnsStrategy::RedirHost, false, false, crate::config::TunStackMode::Mixed),
         ] {
             let opts = RuntimeConfigOptions {
                 controller_addr: "127.0.0.1:0".into(),
                 controller_secret: "tok".into(),
                 mode: ProxyMode::Rule,
                 tun_enable: true,
-                tun_stack: crate::config::TunStackMode::Mixed,
+                tun_stack,
                 tcp_concurrent: true,
                 ipv6,
                 dns_strategy,
